@@ -1,4 +1,3 @@
-import matchLogo from '../../assets/images/match.png';
 import { useEffect, useRef, useState } from 'react';
 import { Animated } from 'react-native';
 import { supabase } from '@/lib/supabase';
@@ -25,6 +24,7 @@ type MatchModalProps = {
   matchId?: string | null;
   onContinue: () => void;
 };
+const matchLogo = require('../../assets/images/match.png');
 
 export default function MatchModal({
   visible,

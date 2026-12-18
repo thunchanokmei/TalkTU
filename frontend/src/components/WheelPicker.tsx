@@ -5,6 +5,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type ScrollViewInstance,
 } from 'react-native';
 
 type WheelPickerProps = {
@@ -24,7 +25,7 @@ export default function WheelPicker({
   showSelectionBackground = false,
   onValueChange,
 }: WheelPickerProps) {
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const selectedIndex = Math.max(0, items.indexOf(value));
 
   useEffect(() => {

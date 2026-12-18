@@ -20,6 +20,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 
 import { supabase } from '../lib/supabase';
 import * as Clipboard from 'expo-clipboard';
+import { unregisterDeviceToken, resetPushLogoutState } from '../lib/deviceTokenService';
 
 const THEME_GRADIENT = ['#FF8D88', '#FFAF79', '#FFD86E'] as const;
 
@@ -142,12 +143,28 @@ function AccountSettingsContent() {
     };
 
     const performLogout = async () => {
-        const { error } = await supabase.auth.signOut();
+        const tokenRemoved = await unregisterDeviceToken();
 
-        if (error) {
-            console.error('Unable to log out:', error);
+        if (!tokenRemoved) {
+            const message =
+                'Unable to disable push notifications for this device. Please check your connection and try again.';
+
+            if (Platform.OS === 'web') {
+                window.alert(message);
+            } else {
+                Alert.alert('Log out failed', message);
+            }
             return;
         }
+
+        const { error } = await supabase.auth.signOut({
+            scope: 'local',
+        });
+
+        if (error) {
+            console.warn('Sign out warning:', error.message);
+        }
+
         router.dismissAll();
         router.replace('/(auth)/login');
     };

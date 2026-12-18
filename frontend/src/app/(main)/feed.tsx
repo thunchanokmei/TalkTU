@@ -957,7 +957,7 @@ export default function FeedScreen() {
                       </Text>
                     </View>
                   </TouchableOpacity>
-                ) : null
+                ) : undefined
               }
               ListEmptyComponent={
                 <View style={styles.empty}>
@@ -990,7 +990,7 @@ export default function FeedScreen() {
                     style={{ marginVertical: 18 }}
                     color="#FF7F87"
                   />
-                ) : null
+                ) : undefined
               }
               renderItem={({ item }) => (
                 <FeedPostCard

@@ -701,13 +701,13 @@ function EditProfileContent() {
             const imageContext = ImageManipulator.manipulate(imageUri);
 
             imageContext.resize({
-                width: 1200,
+                width: 1080,
             });
 
             const renderedImage = await imageContext.renderAsync();
 
             const compressedImage = await renderedImage.saveAsync({
-                compress: 0.75,
+                compress: 0.7,
                 format: SaveFormat.JPEG,
             });
 

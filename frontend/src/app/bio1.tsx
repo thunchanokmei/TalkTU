@@ -758,13 +758,13 @@ export default function Bio1Screen() {
       const imageContext = ImageManipulator.manipulate(imageUri);
 
       imageContext.resize({
-        width: 1200,
+        width: 1080,
       });
 
       const renderedImage = await imageContext.renderAsync();
 
       const compressedImage = await renderedImage.saveAsync({
-        compress: 0.75,
+        compress: 0.7,
         format: SaveFormat.JPEG,
       });
 
@@ -793,14 +793,6 @@ export default function Bio1Screen() {
     return storagePath;
   };
 
-  /*
-   * บันทึกรูปทั้งหมดตามลำดับช่องปัจจุบัน
-   *
-   * 1) อัปโหลดรูปใหม่ (ลองซ้ำ 1 ครั้งถ้าพลาด)
-   * 2) ช่องไหนรูปเปลี่ยน -> upsert ที่ position นั้น
-   * 3) ช่องที่ว่างแต่เดิมมีรูป -> ลบ row
-   * 4) ลบไฟล์ใน storage ของรูปที่ไม่ได้ใช้แล้ว
-   */
   const savePhotos = async (userId: string) => {
     const desiredPaths: (string | null)[] = [];
 

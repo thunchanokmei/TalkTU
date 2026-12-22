@@ -376,6 +376,35 @@ export async function createReply(
   return data as string;
 }
 
+/**
+ * Delete the signed-in user's comment or reply. RLS enforces ownership.
+ * Confirm before calling: deleting a parent also deletes all its replies.
+ */
+export async function deleteComment(commentId: string): Promise<void> {
+  const id = commentId.trim();
+
+  if (!id) {
+    throw new Error('Comment ID is required.');
+  }
+
+  const { data, error } = await supabase
+    .from('comments')
+    .delete()
+    .eq('id', id)
+    .is('deleted_at', null)
+    .select('id')
+    .maybeSingle();
+
+  if (error) {
+    throw error;
+  }
+
+  if (!data) {
+    throw new Error(
+      'Comment not found or you do not have permission to delete it.'
+    );
+  }
+}
 
 /* ======================================================
    DELETE OWN POST

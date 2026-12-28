@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useRef,
   useState,
 } from 'react';
 
@@ -39,6 +40,7 @@ import * as Notifications from 'expo-notifications';
 import {
   router,
   useFocusEffect,
+  useLocalSearchParams,
 } from 'expo-router';
 
 import {
@@ -57,6 +59,7 @@ import {
   createPost,
   deletePost,
   getFeedPosts,
+  getPostById,
   getPostComments,
   getPostImageUrl,
   togglePostLike,
@@ -69,8 +72,11 @@ import type {
 } from '../../features/feed/types';
 
 import {
-  getNotificationBadges,
-  markMyPostsAsSeen,
+  getUnreadPostIds,
+  markPostAsSeen,
+  subscribeToNotificationBadgeChanges,
+  getNotificationPostTarget,
+  markFeedNotificationAsRead,
 } from '../../features/notifications/services/notificationBadgeService';
 
 import {
@@ -138,7 +144,13 @@ const REPORT_REASONS: ReportReason[] = [
 
 export default function FeedScreen() {
   const { width } = useWindowDimensions();
-
+  const {
+    notificationId,
+    notificationTapId,
+  } = useLocalSearchParams<{
+    notificationId?: string;
+    notificationTapId?: string;
+  }>();
 
   /* =======================================================
      FEED STATE
@@ -150,7 +162,17 @@ export default function FeedScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [activeFeedTab, setActiveFeedTab] = useState<FeedTab>('feed');
-  const [hasMyPostsNotification, setHasMyPostsNotification] = useState(false);
+  const [unreadPostIds, setUnreadPostIds] = useState<Set<string>>(
+    () => new Set<string>()
+  );
+  // Keep old notified posts separate from the main Feed pagination.
+  const [extraMyPosts, setExtraMyPosts] = useState<FeedPost[]>([]);
+  const [loadingUnreadPosts, setLoadingUnreadPosts] = useState(false);
+  const badgeRequestRef = useRef(0);
+  const badgeFocusedRef = useRef(false);
+  const detailRequestRef = useRef(0);
+
+  const hasMyPostsNotification = unreadPostIds.size > 0;
 
 
   /* =======================================================
@@ -220,10 +242,29 @@ export default function FeedScreen() {
       : width - 24;
 
 
+  const loadedOwnPosts = posts.filter((post) => post.is_mine);
+  const loadedPostIds = new Set(posts.map((post) => post.post_id));
+
   const visiblePosts =
     activeFeedTab === 'mine'
-      ? posts.filter((post) => post.is_mine)
+      ? [
+        ...loadedOwnPosts,
+        ...extraMyPosts.filter(
+          (post) => post.is_mine && !loadedPostIds.has(post.post_id)
+        ),
+      ].sort((a, b) =>
+        b.created_at.localeCompare(a.created_at) ||
+        b.post_id.localeCompare(a.post_id)
+      )
       : posts;
+
+  // Update both lists without changing the main Feed pagination offset.
+  const updatePostLists = (
+    update: (current: FeedPost[]) => FeedPost[]
+  ) => {
+    setPosts(update);
+    setExtraMyPosts(update);
+  };
 
 
   /* ======================================================
@@ -252,30 +293,41 @@ export default function FeedScreen() {
     void loadFeed();
   }, [loadFeed]);
 
-  // อัปเดตจุดแจ้งเตือนเฉพาะเมื่อ Feed ถูกเปิด/กลับมาหน้าแอป
-  // และเมื่อมี Push เข้ามาขณะเปิดแอป เพื่อลดการ Query แบบถี่ ๆ
+  // Refresh from the database, not from a local read flag.
+  const refreshUnreadPosts = useCallback(async () => {
+    if (!badgeFocusedRef.current) return;
+
+    const request = ++badgeRequestRef.current;
+
+    try {
+      const ids = await getUnreadPostIds();
+
+      if (
+        badgeFocusedRef.current &&
+        request === badgeRequestRef.current
+      ) {
+        setUnreadPostIds(new Set(ids));
+      }
+    } catch (error) {
+      // Preserve the last known badges on network/permission errors.
+      console.warn('Load unread post IDs failed:', error);
+    }
+  }, []);
+
   useFocusEffect(
     useCallback(() => {
-      let isActive = true;
+      badgeFocusedRef.current = true;
+      void refreshUnreadPosts();
 
-      const refreshBadge = async () => {
-        try {
-          const badges = await getNotificationBadges();
-          if (isActive) {
-            setHasMyPostsNotification(badges.myPosts);
-          }
-        } catch (error) {
-          console.warn('Load My post badge failed:', error);
-        }
-      };
-
-      void refreshBadge();
+      const unsubscribe = subscribeToNotificationBadgeChanges(() => {
+        void refreshUnreadPosts();
+      });
 
       const appStateSubscription = AppState.addEventListener(
         'change',
         (state) => {
           if (state === 'active') {
-            void refreshBadge();
+            void refreshUnreadPosts();
           }
         }
       );
@@ -284,26 +336,95 @@ export default function FeedScreen() {
         Platform.OS === 'web'
           ? null
           : Notifications.addNotificationReceivedListener(() => {
-              void refreshBadge();
-            });
+            void refreshUnreadPosts();
+          });
 
       return () => {
-        isActive = false;
+        badgeFocusedRef.current = false;
+        badgeRequestRef.current += 1;
+        unsubscribe();
         appStateSubscription.remove();
         notificationSubscription?.remove();
       };
-    }, [])
+    }, [refreshUnreadPosts])
   );
 
-  const openMyPosts = async () => {
-    setActiveFeedTab('mine');
+  // Old posts with notifications must also be reachable from My post.
+  // Keep these rows separate so posts.length remains the Feed offset.
+  useEffect(() => {
+    let active = true;
 
-    try {
-      await markMyPostsAsSeen();
-      setHasMyPostsNotification(false);
-    } catch (error) {
-      console.warn('Mark My post notifications as read failed:', error);
+    if (activeFeedTab !== 'mine' || loading) {
+      setLoadingUnreadPosts(false);
+      return;
     }
+
+    const knownIds = new Set([
+      ...posts.map((post) => post.post_id),
+      ...extraMyPosts.map((post) => post.post_id),
+    ]);
+
+    const missingIds = Array.from(unreadPostIds).filter(
+      (id) => !knownIds.has(id)
+    );
+
+    if (missingIds.length === 0) {
+      setLoadingUnreadPosts(false);
+      return;
+    }
+
+    const loadUnreadPosts = async () => {
+      setLoadingUnreadPosts(true);
+      const found: FeedPost[] = [];
+
+      try {
+        // Bound concurrency instead of starting all requests at once.
+        for (let index = 0; index < missingIds.length; index += 5) {
+          if (!active) return;
+
+          const results = await Promise.allSettled(
+            missingIds.slice(index, index + 5).map(getPostById)
+          );
+
+          if (!active) return;
+
+          for (const result of results) {
+            if (result.status === 'fulfilled') {
+              if (result.value?.is_mine === true) {
+                found.push(result.value);
+              }
+            } else {
+              console.warn('Load old notified post failed:', result.reason);
+            }
+          }
+        }
+
+        if (active && found.length > 0) {
+          setExtraMyPosts((current) => {
+            const byId = new Map(
+              current.map((post) => [post.post_id, post] as const)
+            );
+            for (const post of found) {
+              byId.set(post.post_id, post);
+            }
+            return Array.from(byId.values());
+          });
+        }
+      } finally {
+        if (active) setLoadingUnreadPosts(false);
+      }
+    };
+
+    void loadUnreadPosts();
+
+    return () => {
+      active = false;
+    };
+  }, [activeFeedTab, loading, posts, extraMyPosts, unreadPostIds]);
+
+  const openMyPosts = () => {
+    setActiveFeedTab('mine');
+    void refreshUnreadPosts();
   };
 
 
@@ -314,11 +435,13 @@ export default function FeedScreen() {
       const data = await getFeedPosts(PAGE_SIZE, 0);
 
       setPosts(data);
+      setExtraMyPosts([]);
       setHasMore(data.length === PAGE_SIZE);
     } catch (error) {
       console.error('Refresh feed error:', error);
     } finally {
       setRefreshing(false);
+      void refreshUnreadPosts();
     }
   };
 
@@ -483,7 +606,7 @@ export default function FeedScreen() {
     });
 
 
-    setPosts((current) =>
+    updatePostLists((current) =>
       current.map((item) =>
         item.post_id === post.post_id ? optimisticUpdate(item) : item
       )
@@ -508,7 +631,7 @@ export default function FeedScreen() {
       });
 
 
-      setPosts((current) =>
+      updatePostLists((current) =>
         current.map((item) =>
           item.post_id === post.post_id ? applyResult(item) : item
         )
@@ -532,34 +655,207 @@ export default function FeedScreen() {
      POST DETAIL + COMMENTS
   ====================================================== */
 
-  const openPostDetail = async (post: FeedPost) => {
-    setSelectedPost(post);
-    setDetailVisible(true);
-    setCommentText('');
-    setComments([]);
-    setReplyingTo(null);
 
+  const openPostDetail = useCallback(
+    async (
+      post: FeedPost
+    ): Promise<FeedComment[] | null> => {
+      const request = ++detailRequestRef.current;
 
-    try {
+      setSelectedPost(post);
+      setDetailVisible(true);
+      setCommentText('');
+      setComments([]);
+      setReplyingTo(null);
       setCommentsLoading(true);
 
-      const data = await getPostComments(post.post_id);
+      let loadedComments: FeedComment[];
 
-      setComments(data);
-    } catch (error) {
-      console.error('Load comments error:', error);
+      try {
+        loadedComments = await getPostComments(
+          post.post_id
+        );
 
-      Alert.alert('Error', 'Unable to load comments.');
-    } finally {
-      setCommentsLoading(false);
-    }
-  };
+        if (request !== detailRequestRef.current) {
+          return null;
+        }
 
+        setComments(loadedComments);
+      } catch (error) {
+        if (request === detailRequestRef.current) {
+          console.error(
+            'Load comments error:',
+            error
+          );
+
+          Alert.alert(
+            'Error',
+            'Unable to load comments.'
+          );
+        }
+
+        return null;
+      } finally {
+        if (request === detailRequestRef.current) {
+          setCommentsLoading(false);
+        }
+      }
+
+      if (
+        post.is_mine === true &&
+        request === detailRequestRef.current
+      ) {
+        try {
+          await markPostAsSeen(post.post_id);
+        } catch (error) {
+          console.warn(
+            'Mark post notifications as read failed:',
+            error
+          );
+        }
+      }
+
+      if (request !== detailRequestRef.current) {
+        return null;
+      }
+
+      return loadedComments;
+    },
+    []
+  );
+
+
+  /* ======================================================
+     OPEN POST FROM NOTIFICATION
+  ====================================================== */
+
+  useFocusEffect(
+    useCallback(() => {
+      if (
+        typeof notificationId !== 'string' ||
+        !notificationId
+      ) {
+        return;
+      }
+
+      let active = true;
+
+      const openNotificationPost = async () => {
+        try {
+          // Resolve target through the secure database RPC.
+          const target =
+            await getNotificationPostTarget(
+              notificationId
+            );
+
+          if (!active) return;
+
+          if (!target) {
+            Alert.alert(
+              'Notification unavailable',
+              'This content is no longer available.'
+            );
+
+            // Clear only the notification that was tapped.
+            await markFeedNotificationAsRead(
+              notificationId
+            );
+
+            return;
+          }
+
+          // Always fetch current post data from the database.
+          const post = await getPostById(
+            target.post_id
+          );
+
+          if (!active) return;
+
+          if (!post) {
+            Alert.alert(
+              'Post unavailable',
+              'This post is no longer available.'
+            );
+
+            await markFeedNotificationAsRead(
+              notificationId
+            );
+
+            return;
+          }
+
+          const loadedComments =
+            await openPostDetail(post);
+
+          if (!active || loadedComments === null) {
+            return;
+          }
+
+          // A reply or comment may not be in the loaded page.
+          // Do not mark that specific notification as read
+          // if its related comment has not been loaded.
+          if (
+            target.comment_id &&
+            !loadedComments.some(
+              (comment) =>
+                comment.comment_id ===
+                target.comment_id
+            )
+          ) {
+            Alert.alert(
+              'Post opened',
+              'The related comment is not currently available in the loaded comments.'
+            );
+
+            return;
+          }
+
+          await markFeedNotificationAsRead(
+            notificationId
+          );
+
+        } catch (error) {
+          if (!active) return;
+
+          console.warn(
+            'Open notification post failed:',
+            error
+          );
+
+          Alert.alert(
+            'Unable to open post',
+            'Please try again.'
+          );
+
+          // Keep unread status if a network/database error occurs.
+        } finally {
+          if (active) {
+            router.setParams({
+              notificationId: '',
+              notificationTapId: '',
+            });
+          }
+        }
+      };
+
+      void openNotificationPost();
+
+      return () => {
+        active = false;
+      };
+    }, [
+      notificationId,
+      notificationTapId,
+      openPostDetail,
+    ])
+  );
 
   const closePostDetail = () => {
+    detailRequestRef.current += 1;
     setDetailVisible(false);
     setSelectedPost(null);
     setComments([]);
+    setCommentsLoading(false);
     setCommentText('');
     setReplyingTo(null);
   };
@@ -603,7 +899,7 @@ export default function FeedScreen() {
         comment_count: topLevelCount,
       });
 
-      setPosts((current) =>
+      updatePostLists((current) =>
         current.map((post) =>
           post.post_id === selectedPost.post_id
             ? updateCount(post)
@@ -746,7 +1042,7 @@ export default function FeedScreen() {
       });
 
 
-      setPosts((current) =>
+      updatePostLists((current) =>
         current.map((post) =>
           post.post_id === editingPost.post_id
             ? updatePost(post)
@@ -791,7 +1087,15 @@ export default function FeedScreen() {
 
       await deletePost(postId);
 
-      setPosts((current) =>
+      // A deliberately deleted own post can no longer be opened.
+      // Clear only this post's own Like/Comment notifications.
+      try {
+        await markPostAsSeen(postId);
+      } catch (error) {
+        console.warn('Clear deleted post notifications failed:', error);
+      }
+
+      updatePostLists((current) =>
         current.filter((item) => item.post_id !== postId)
       );
 
@@ -943,7 +1247,7 @@ export default function FeedScreen() {
               styles.feedTab,
               activeFeedTab === 'mine' && styles.feedTabActive,
             ]}
-            onPress={() => { void openMyPosts(); }}
+            onPress={openMyPosts}
           >
             <View style={styles.myPostLabelRow}>
               <Text
@@ -978,13 +1282,14 @@ export default function FeedScreen() {
           ) : (
             <FlatList
               data={visiblePosts}
+              extraData={unreadPostIds}
               keyExtractor={(item) => item.post_id}
               showsVerticalScrollIndicator={false}
               contentContainerStyle={
-                  visiblePosts.length === 0
+                visiblePosts.length === 0
                   ? styles.feedEmptyContent
                   : styles.feedContent
-}
+              }
               refreshControl={
                 <RefreshControl
                   refreshing={refreshing}
@@ -1028,41 +1333,60 @@ export default function FeedScreen() {
                 ) : undefined
               }
               ListEmptyComponent={
-                <View style={styles.empty}>
-                  <Ionicons
-                    name={
-                      activeFeedTab === 'mine'
-                        ? 'document-text-outline'
-                        : 'chatbubbles-outline'
-                    }
-                    size={54}
-                    color="#FF9B87"
+                activeFeedTab === 'mine' && loadingUnreadPosts ? (
+                  <ActivityIndicator
+                    style={{ marginVertical: 24 }}
+                    color="#FF7F87"
                   />
+                ) : (
+                  <View style={styles.empty}>
+                    <Ionicons
+                      name={
+                        activeFeedTab === 'mine'
+                          ? 'document-text-outline'
+                          : 'chatbubbles-outline'
+                      }
+                      size={54}
+                      color="#FF9B87"
+                    />
 
-                  <Text style={styles.emptyTitle}>
-                    {activeFeedTab === 'mine'
-                      ? 'No posts yet'
-                      : 'Nothing here yet'}
-                  </Text>
+                    <Text style={styles.emptyTitle}>
+                      {activeFeedTab === 'mine'
+                        ? 'No posts yet'
+                        : 'Nothing here yet'}
+                    </Text>
 
-                  <Text style={styles.stateText}>
-                    {activeFeedTab === 'mine'
-                      ? 'Your posts will appear here.'
-                      : 'Be the first anonymous post!'}
-                  </Text>
-                </View>
+                    <Text style={styles.stateText}>
+                      {activeFeedTab === 'mine'
+                        ? 'Your posts will appear here.'
+                        : 'Be the first anonymous post!'}
+                    </Text>
+                  </View>
+                )
               }
               ListFooterComponent={
-                loadingMore ? (
+                loadingMore || (activeFeedTab === 'mine' && loadingUnreadPosts) ? (
                   <ActivityIndicator
                     style={{ marginVertical: 18 }}
                     color="#FF7F87"
                   />
+                ) : activeFeedTab === 'mine' && hasMore ? (
+                  <TouchableOpacity
+                    style={styles.loadMoreMyPostsButton}
+                    onPress={() => { void loadMore(); }}
+                  >
+                    <Text style={styles.loadMoreMyPostsText}>
+                      Load more posts
+                    </Text>
+                  </TouchableOpacity>
                 ) : undefined
               }
               renderItem={({ item }) => (
                 <FeedPostCard
                   post={item}
+                  hasUnreadNotification={
+                    item.is_mine === true && unreadPostIds.has(item.post_id)
+                  }
                   onOpen={() => openPostDetail(item)}
                   onLike={() => handleLike(item)}
                   onComment={() => openPostDetail(item)}
@@ -1856,6 +2180,7 @@ function FeedPostCard({
   onComment,
   onMore,
   detailMode = false,
+  hasUnreadNotification = false,
 }: {
   post: FeedPost;
   onOpen: () => void;
@@ -1863,6 +2188,7 @@ function FeedPostCard({
   onComment: () => void;
   onMore: () => void;
   detailMode?: boolean;
+  hasUnreadNotification?: boolean;
 }) {
   return (
     <View
@@ -1901,9 +2227,18 @@ function FeedPostCard({
         </View>
 
 
-        <TouchableOpacity style={styles.moreButton} onPress={onMore}>
-          <Ionicons name="ellipsis-horizontal" size={22} color="#777777" />
-        </TouchableOpacity>
+        <View style={styles.postHeaderActions}>
+          {post.is_mine === true && !detailMode && hasUnreadNotification && (
+            <View
+              style={styles.postUnreadDot}
+              accessible
+              accessibilityLabel="New activity on your post"
+            />
+          )}
+          <TouchableOpacity style={styles.moreButton} onPress={onMore}>
+            <Ionicons name="ellipsis-horizontal" size={22} color="#777777" />
+          </TouchableOpacity>
+        </View>
       </View>
 
 
@@ -2259,6 +2594,31 @@ const styles = StyleSheet.create({
     backgroundColor: '#E53935',
   },
 
+  postHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+
+  postUnreadDot: {
+    width: 9,
+    height: 9,
+    borderRadius: 4.5,
+    backgroundColor: '#E53935',
+    marginRight: 8,
+  },
+
+  loadMoreMyPostsButton: {
+    alignSelf: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+
+  loadMoreMyPostsText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#FF817B',
+  },
+
   feedTabDivider: {
     width: StyleSheet.hairlineWidth,
     height: 22,
@@ -2269,18 +2629,18 @@ const styles = StyleSheet.create({
   /* FEED */
 
   /* FEED */
-feedContainer: {
-  flex: 1,
-},
+  feedContainer: {
+    flex: 1,
+  },
 
-feedContent: {
-  paddingBottom: 18,
-},
+  feedContent: {
+    paddingBottom: 18,
+  },
 
-feedEmptyContent: {
-  flexGrow: 1,
-  paddingBottom: 18,
-},
+  feedEmptyContent: {
+    flexGrow: 1,
+    paddingBottom: 18,
+  },
 
 
   /* QUICK COMPOSER */
@@ -2445,19 +2805,19 @@ feedEmptyContent: {
   },
 
 
-stateText: {
-  marginTop: 8,
-  fontSize: 12,
-  textAlign: 'center',
-  color: '#888888',
-},
+  stateText: {
+    marginTop: 8,
+    fontSize: 12,
+    textAlign: 'center',
+    color: '#888888',
+  },
 
   empty: {
-  flex: 1,
-  justifyContent: 'center',
-  alignItems: 'center',
-  paddingHorizontal: 24,
-},
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 24,
+  },
 
 
   emptyTitle: {

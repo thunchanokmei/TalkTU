@@ -4,7 +4,6 @@ import * as Notifications from 'expo-notifications';
 import {
   getNotificationBadges,
   markMatchesAsSeen,
-  markRepliesAsSeen,
   subscribeToNotificationBadgeChanges,
   type NotificationBadgeState,
 } from '../../features/notifications/services/notificationBadgeService';
@@ -349,13 +348,8 @@ export default function BottomNavigation({
       });
     }
 
-    // ตอนนี้ยังไม่มีหน้าเปิด Reply โดยตรง จึงเคลียร์จุด Reply
-    // เมื่อผู้ใช้กดเข้าแท็บ Feed (จุด My post เคลียร์แยกต่างหาก)
-    if (item.key === 'board') {
-      void markRepliesAsSeen().catch((error) => {
-        console.warn('Mark reply as seen failed:', error);
-      });
-    }
+    // Feed ไม่เคลียร์ Reply ทั้งหมดเมื่อสลับแท็บ
+    // ให้หน้า Feed จัดการสถานะอ่านของรายการที่เปิดจริง
 
     if (item.key === latest.current.activeTab) return;
 

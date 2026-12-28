@@ -1,11 +1,19 @@
 
-import { useEffect, useRef } from 'react';
-import { Platform } from 'react-native';
-import { Stack } from 'expo-router';
+import { useEffect, useRef, useState } from 'react';
+import { Alert, Platform } from 'react-native';
+
+import {
+  Stack,
+  router,
+  useRootNavigationState,
+  useSegments,
+} from 'expo-router';
+
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as Notifications from 'expo-notifications';
 
 import { supabase } from '../lib/supabase';
+
 import {
   registerDeviceToken,
   resetPushLogoutState,
@@ -42,6 +50,197 @@ async function setupNotificationChannel() {
   });
 }
 
+/* ======================================================
+   NOTIFICATION TAP NAVIGATION
+====================================================== */
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidUuid(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    UUID_PATTERN.test(value)
+  );
+}
+
+function NotificationTapNavigation({
+  userId,
+}: {
+  userId: string | null;
+}) {
+  const response =
+    Notifications.useLastNotificationResponse();
+
+  const rootState = useRootNavigationState();
+  const segments = useSegments() as string[];
+
+  const handledResponses = useRef(new Set<string>());
+
+  // Wait until the authenticated part of the app is ready.
+  const appReady =
+    Boolean(rootState?.key) &&
+    (
+      segments[0] === '(main)' ||
+      [
+        'edit-profile',
+        'preview-profile',
+        'account-settings',
+      ].includes(segments[0])
+    );
+
+  useEffect(() => {
+    if (!response || !userId || !appReady) {
+      return;
+    }
+
+    if (
+      response.actionIdentifier !==
+      Notifications.DEFAULT_ACTION_IDENTIFIER
+    ) {
+      return;
+    }
+
+    const request = response.notification.request;
+
+    const notificationId =
+      request.content.data?.notificationId;
+
+    const responseKey =
+      `${request.identifier}:${String(notificationId)}`;
+
+    let cancelled = false;
+
+    const clearResponse = () => {
+      try {
+        const latest =
+          Notifications.getLastNotificationResponse();
+
+        // Do not accidentally clear a newer notification tap.
+        if (
+          latest?.notification.request.identifier ===
+          request.identifier
+        ) {
+          Notifications.clearLastNotificationResponse();
+        }
+      } catch (error) {
+        console.warn(
+          'Clear notification response failed:',
+          error
+        );
+      }
+    };
+
+    if (handledResponses.current.has(responseKey)) {
+      clearResponse();
+      return;
+    }
+
+    const finish = () => {
+      handledResponses.current.add(responseKey);
+      clearResponse();
+    };
+
+    const navigateFromNotification = async () => {
+      try {
+        if (!isValidUuid(notificationId)) {
+          finish();
+          return;
+        }
+
+        // Do not trust targetId and type from Push Payload alone.
+        // Read the real notification using the current user's RLS.
+        const { data, error } = await supabase
+          .from('notifications')
+          .select(
+            'id, type, target_type, target_id'
+          )
+          .eq('id', notificationId)
+          .eq('recipient_id', userId)
+          .maybeSingle();
+
+        if (cancelled) return;
+
+        if (error) throw error;
+
+        if (!data) {
+          finish();
+          return;
+        }
+
+        switch (data.type) {
+          case 'new_match':
+          case 'new_message': {
+            if (
+              data.target_type !== 'chat' ||
+              !isValidUuid(data.target_id)
+            ) {
+              finish();
+              return;
+            }
+
+            router.navigate({
+              pathname: '/(main)/chat/[matchId]',
+              params: {
+                matchId: data.target_id,
+              },
+            });
+
+            finish();
+            return;
+          }
+
+          case 'post_like':
+          case 'post_comment':
+          case 'comment_reply': {
+            // Feed resolves the real target through the RPC.
+            router.navigate({
+              pathname: '/(main)/feed',
+              params: {
+                notificationId: data.id,
+                notificationTapId: request.identifier,
+              },
+            });
+
+            finish();
+            return;
+          }
+
+          default:
+            finish();
+        }
+      } catch (error) {
+        if (cancelled) return;
+
+        console.warn(
+          'Notification navigation failed:',
+          error
+        );
+
+        Alert.alert(
+          'Unable to open notification',
+          'Please try again.'
+        );
+
+        // Clear the tap response, not the unread database status.
+        clearResponse();
+      }
+    };
+
+    void navigateFromNotification();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [response, userId, appReady]);
+
+  return null;
+}
+
+/* ======================================================
+   SCREEN TRANSITIONS
+====================================================== */
+
 const slideUp = {
   presentation: 'fullScreenModal',
   animation: 'slide_from_bottom',
@@ -52,19 +251,38 @@ const slideUp = {
 ====================================================== */
 
 export default function RootLayout() {
-  const lastRegistrationUserId = useRef<string | null>(null);
+  const lastRegistrationUserId =
+    useRef<string | null>(null);
+
+  const [
+    notificationUserId,
+    setNotificationUserId,
+  ] = useState<string | null>(null);
 
   useEffect(() => {
-    let registrationTimer: ReturnType<typeof setTimeout> | null = null;
+    let registrationTimer:
+      ReturnType<typeof setTimeout> | null = null;
+
     let mounted = true;
 
     setupNotificationChannel().catch((error) => {
-      console.warn('Notification channel error:', error);
+      console.warn(
+        'Notification channel error:',
+        error
+      );
     });
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
+
+      // Keep the notification handler synced with authentication.
+      if (mounted) {
+        setNotificationUserId(
+          session?.user?.id ?? null
+        );
+      }
+
       if (event === 'SIGNED_OUT') {
         lastRegistrationUserId.current = null;
 
@@ -90,7 +308,9 @@ export default function RootLayout() {
         return;
       }
 
-      if (lastRegistrationUserId.current === userId) {
+      if (
+        lastRegistrationUserId.current === userId
+      ) {
         return;
       }
 
@@ -100,7 +320,7 @@ export default function RootLayout() {
         clearTimeout(registrationTimer);
       }
 
-      // Defer asynchronous Supabase work outside the auth callback.
+      // Keep the existing device token registration logic.
       registrationTimer = setTimeout(() => {
         registrationTimer = null;
 
@@ -116,7 +336,11 @@ export default function RootLayout() {
             }
           })
           .catch((error) => {
-            console.warn('Push registration error:', error);
+            console.warn(
+              'Push registration error:',
+              error
+            );
+
             lastRegistrationUserId.current = null;
           });
       }, 0);
@@ -135,6 +359,7 @@ export default function RootLayout() {
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
+
       <Stack screenOptions={{ headerShown: false }}>
         <Stack.Screen
           name="(main)"
@@ -158,6 +383,13 @@ export default function RootLayout() {
           options={slideUp}
         />
       </Stack>
+
+      {Platform.OS !== 'web' && (
+        <NotificationTapNavigation
+          userId={notificationUserId}
+        />
+      )}
+
     </GestureHandlerRootView>
   );
 }

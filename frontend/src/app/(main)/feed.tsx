@@ -14,6 +14,7 @@ import {
   Platform,
   Pressable,
   RefreshControl,
+  AppState,
   ScrollView,
   StyleSheet,
   Text,
@@ -33,9 +34,11 @@ import {
 
 import * as ImagePicker
   from 'expo-image-picker';
+import * as Notifications from 'expo-notifications';
 
 import {
   router,
+  useFocusEffect,
 } from 'expo-router';
 
 import {
@@ -64,6 +67,11 @@ import type {
   FeedComment,
   FeedPost,
 } from '../../features/feed/types';
+
+import {
+  getNotificationBadges,
+  markMyPostsAsSeen,
+} from '../../features/notifications/services/notificationBadgeService';
 
 import {
   Gesture,
@@ -142,6 +150,7 @@ export default function FeedScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [activeFeedTab, setActiveFeedTab] = useState<FeedTab>('feed');
+  const [hasMyPostsNotification, setHasMyPostsNotification] = useState(false);
 
 
   /* =======================================================
@@ -242,6 +251,60 @@ export default function FeedScreen() {
   useEffect(() => {
     void loadFeed();
   }, [loadFeed]);
+
+  // อัปเดตจุดแจ้งเตือนเฉพาะเมื่อ Feed ถูกเปิด/กลับมาหน้าแอป
+  // และเมื่อมี Push เข้ามาขณะเปิดแอป เพื่อลดการ Query แบบถี่ ๆ
+  useFocusEffect(
+    useCallback(() => {
+      let isActive = true;
+
+      const refreshBadge = async () => {
+        try {
+          const badges = await getNotificationBadges();
+          if (isActive) {
+            setHasMyPostsNotification(badges.myPosts);
+          }
+        } catch (error) {
+          console.warn('Load My post badge failed:', error);
+        }
+      };
+
+      void refreshBadge();
+
+      const appStateSubscription = AppState.addEventListener(
+        'change',
+        (state) => {
+          if (state === 'active') {
+            void refreshBadge();
+          }
+        }
+      );
+
+      const notificationSubscription =
+        Platform.OS === 'web'
+          ? null
+          : Notifications.addNotificationReceivedListener(() => {
+              void refreshBadge();
+            });
+
+      return () => {
+        isActive = false;
+        appStateSubscription.remove();
+        notificationSubscription?.remove();
+      };
+    }, [])
+  );
+
+  const openMyPosts = async () => {
+    setActiveFeedTab('mine');
+
+    try {
+      await markMyPostsAsSeen();
+      setHasMyPostsNotification(false);
+    } catch (error) {
+      console.warn('Mark My post notifications as read failed:', error);
+    }
+  };
 
 
   const refreshFeed = async () => {
@@ -880,16 +943,21 @@ export default function FeedScreen() {
               styles.feedTab,
               activeFeedTab === 'mine' && styles.feedTabActive,
             ]}
-            onPress={() => setActiveFeedTab('mine')}
+            onPress={() => { void openMyPosts(); }}
           >
-            <Text
-              style={[
-                styles.feedTabText,
-                activeFeedTab === 'mine' && styles.feedTabTextActive,
-              ]}
-            >
-              My post
-            </Text>
+            <View style={styles.myPostLabelRow}>
+              <Text
+                style={[
+                  styles.feedTabText,
+                  activeFeedTab === 'mine' && styles.feedTabTextActive,
+                ]}
+              >
+                My post
+              </Text>
+              {hasMyPostsNotification && (
+                <View style={styles.myPostsBadgeDot} />
+              )}
+            </View>
           </TouchableOpacity>
         </View>
 
@@ -2176,6 +2244,20 @@ const styles = StyleSheet.create({
   feedTabText: { fontSize: 13, fontWeight: '500', color: '#AAAAAA' },
 
   feedTabTextActive: { fontWeight: '700', color: '#FF827C' },
+
+  myPostLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  myPostsBadgeDot: {
+    marginLeft: 6,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#E53935',
+  },
 
   feedTabDivider: {
     width: StyleSheet.hairlineWidth,

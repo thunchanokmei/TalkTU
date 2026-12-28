@@ -1,8 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '../../lib/supabase';
+import * as Notifications from 'expo-notifications';
+import {
+  getNotificationBadges,
+  markMatchesAsSeen,
+  markRepliesAsSeen,
+  subscribeToNotificationBadgeChanges,
+  type NotificationBadgeState,
+} from '../../features/notifications/services/notificationBadgeService';
 import { getMyUnreadCounts } from '../../features/chat/services/chatService';
 import {
   Animated,
+  AppState,
   LayoutChangeEvent,
   PanResponder,
   Platform,
@@ -67,6 +76,12 @@ export default function BottomNavigation({
   const activeTab = getTabFromPath(pathname);
 
   const [totalUnread, setTotalUnread] = useState(0);
+  const [notificationBadges, setNotificationBadges] =
+    useState<NotificationBadgeState>({
+      like: false,
+      feed: false,
+      myPosts: false,
+    });
 
   // โหลดจำนวนข้อความที่ยังไม่ได้อ่าน
   useEffect(() => {
@@ -123,6 +138,57 @@ export default function BottomNavigation({
       void supabase.removeChannel(channel);
     };
   }, []);
+
+  // โหลด badge เมื่อเปลี่ยนหน้า กลับเข้าแอป หรือได้รับ Push
+  // ใช้บริการ Supabase ชุดเดียวกับปุ่ม My post เพื่อลดค่า badge ค้าง
+  useEffect(() => {
+    let mounted = true;
+    let requestNumber = 0;
+
+    const refreshBadges = async () => {
+      const currentRequest = ++requestNumber;
+      try {
+        const badges = await getNotificationBadges();
+
+        if (mounted && currentRequest === requestNumber) {
+          setNotificationBadges(badges);
+        }
+      } catch (error) {
+        console.warn('Bottom navigation badge error:', error);
+      }
+    };
+
+    void refreshBadges();
+
+    const appStateSubscription = AppState.addEventListener(
+      'change',
+      (state) => {
+        if (state === 'active') {
+          void refreshBadges();
+        }
+      }
+    );
+
+    const notificationSubscription =
+      Platform.OS === 'web'
+        ? null
+        : Notifications.addNotificationReceivedListener(() => {
+            void refreshBadges();
+          });
+
+    const unsubscribeBadgeChanges =
+      subscribeToNotificationBadgeChanges(() => {
+        void refreshBadges();
+      });
+
+    return () => {
+      mounted = false;
+      requestNumber += 1;
+      appStateSubscription.remove();
+      notificationSubscription?.remove();
+      unsubscribeBadgeChanges();
+    };
+  }, [pathname]);
 
   const { width, height } = useWindowDimensions();
   const shortSide = Math.min(width, height);
@@ -274,10 +340,24 @@ export default function BottomNavigation({
 
   const goTo = (index: number) => {
     const item = NAV_ITEMS[index];
+    if (!item) return;
 
-    if (!item || item.key === latest.current.activeTab) {
-      return;
+    // ถือว่าอ่าน New Match เมื่อกดเปิดแท็บ Like
+    if (item.key === 'like') {
+      void markMatchesAsSeen().catch((error) => {
+        console.warn('Mark match as seen failed:', error);
+      });
     }
+
+    // ตอนนี้ยังไม่มีหน้าเปิด Reply โดยตรง จึงเคลียร์จุด Reply
+    // เมื่อผู้ใช้กดเข้าแท็บ Feed (จุด My post เคลียร์แยกต่างหาก)
+    if (item.key === 'board') {
+      void markRepliesAsSeen().catch((error) => {
+        console.warn('Mark reply as seen failed:', error);
+      });
+    }
+
+    if (item.key === latest.current.activeTab) return;
 
     router.navigate(ROUTES[item.key]);
   };
@@ -507,13 +587,21 @@ export default function BottomNavigation({
               color="#f7f3f3"
             />
 
-            {/* จำนวนข้อความที่ยังไม่ได้อ่าน */}
+            {/* จำนวนข้อความที่ยังไม่ได้อ่าน: ใช้ Logic Chat เดิม */}
             {item.key === 'chat' && totalUnread > 0 && (
               <View style={styles.unreadBadge}>
                 <Text style={styles.unreadBadgeText}>
                   {totalUnread > 99 ? '99+' : totalUnread}
                 </Text>
               </View>
+            )}
+
+            {/* New Match / Feed interaction: แสดงเพียงจุดแดง */}
+            {(
+              (item.key === 'like' && notificationBadges.like) ||
+              (item.key === 'board' && notificationBadges.feed)
+            ) && (
+              <View style={styles.notificationDot} />
             )}
           </Animated.View>
 
@@ -611,5 +699,17 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 9,
     fontWeight: '700',
+  },
+
+  notificationDot: {
+    position: 'absolute',
+    top: -6,
+    right: -9,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: '#E53935',
+    borderWidth: 1,
+    borderColor: '#FFFFFF',
   },
 });

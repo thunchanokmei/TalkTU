@@ -1,5 +1,5 @@
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { Alert, Platform } from 'react-native';
 
 import {
@@ -13,6 +13,11 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as Notifications from 'expo-notifications';
 
 import { supabase } from '../lib/supabase';
+
+import {
+  AuthProvider,
+  useAuth,
+} from '../features/auth/providers/AuthProvider';
 
 import {
   registerDeviceToken,
@@ -251,14 +256,44 @@ const slideUp = {
 ====================================================== */
 
 export default function RootLayout() {
+  return (
+    <AuthProvider>
+      <RootNavigator />
+    </AuthProvider>
+  );
+}
+
+function RootNavigator() {
   const lastRegistrationUserId =
     useRef<string | null>(null);
 
-  const [
-    notificationUserId,
-    setNotificationUserId,
-  ] = useState<string | null>(null);
+  const {
+    userId,
+    isInitializing,
+    isAuthenticated,
+    onboardingStatus,
+  } = useAuth();
 
+  const canAccessAuth =
+    !isInitializing &&
+    !isAuthenticated;
+
+  const canAccessOnboarding =
+    !isInitializing &&
+    isAuthenticated &&
+    onboardingStatus === 'incomplete';
+
+  const canAccessMain =
+    !isInitializing &&
+    isAuthenticated &&
+    onboardingStatus === 'complete';
+
+  const canAccessBio =
+    canAccessOnboarding ||
+    canAccessMain;
+
+  const notificationUserId =
+    canAccessMain ? userId : null;
   useEffect(() => {
     let registrationTimer:
       ReturnType<typeof setTimeout> | null = null;
@@ -275,13 +310,6 @@ export default function RootLayout() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
-
-      // Keep the notification handler synced with authentication.
-      if (mounted) {
-        setNotificationUserId(
-          session?.user?.id ?? null
-        );
-      }
 
       if (event === 'SIGNED_OUT') {
         lastRegistrationUserId.current = null;
@@ -360,29 +388,78 @@ export default function RootLayout() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
 
+
       <Stack screenOptions={{ headerShown: false }}>
-        <Stack.Screen
-          name="(main)"
-          options={{
-            gestureEnabled: false,
-          }}
-        />
 
-        <Stack.Screen
-          name="edit-profile"
-          options={slideUp}
-        />
+        {/* Entry route: loading, error and redirect */}
+        <Stack.Screen name="index" />
 
-        <Stack.Screen
-          name="preview-profile"
-          options={slideUp}
-        />
+        {/* Public routes */}
+        <Stack.Screen name="privacy-policy" />
+        <Stack.Screen name="terms-of-service" />
+        <Stack.Screen name="community-guidelines" />
+        <Stack.Screen name="account-deletion" />
 
-        <Stack.Screen
-          name="account-settings"
-          options={slideUp}
-        />
+        {/* Unauthenticated users only */}
+        <Stack.Protected
+          guard={canAccessAuth}
+          redirectTo="/"
+        >
+          <Stack.Screen name="(auth)" />
+        </Stack.Protected>
+
+        {/* Authenticated users with incomplete onboarding */}
+        <Stack.Protected
+          guard={canAccessOnboarding}
+          redirectTo="/"
+        >
+          <Stack.Screen name="(onboarding)" />
+        </Stack.Protected>
+
+        {/* Shared onboarding and profile editing screens */}
+        <Stack.Protected
+          guard={canAccessBio}
+          redirectTo="/"
+        >
+          <Stack.Screen name="bio1" />
+          <Stack.Screen name="bio2" />
+        </Stack.Protected>
+
+        {/* Authenticated users with completed onboarding */}
+        <Stack.Protected
+          guard={canAccessMain}
+          redirectTo="/"
+        >
+          <Stack.Screen
+            name="(main)"
+            options={{
+              gestureEnabled: false,
+            }}
+          />
+
+          <Stack.Screen
+            name="edit-profile"
+            options={slideUp}
+          />
+
+          <Stack.Screen
+            name="preview-profile"
+            options={slideUp}
+          />
+
+          <Stack.Screen
+            name="account-settings"
+            options={slideUp}
+          />
+
+          <Stack.Screen name="explore" />
+          <Stack.Screen name="filter" />
+          <Stack.Screen name="match" />
+          <Stack.Screen name="user/[userId]" />
+        </Stack.Protected>
+
       </Stack>
+
 
       {Platform.OS !== 'web' && (
         <NotificationTapNavigation

@@ -4,7 +4,6 @@ import {
   ActivityIndicator,
   AppState,
   FlatList,
-  Image,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -62,28 +61,22 @@ type IncomingLike = {
   locations: CandidateLocation[];
 };
 
-const LIKE_TABS: { mode: SwipeMode; label: string }[] = [
-  { mode: 'friends', label: 'Friend' },
-  { mode: 'date', label: 'Date' },
-];
+const MODE_LABELS: Record<SwipeMode, string> = {
+  friends: 'Friend mode',
+  date: 'Date mode',
+};
 
 const PAGE_SIZE = 20;
 
 // ต้องไม่เกินค่าสูงสุดที่ get_incoming_likes อนุญาต
 const MAX_FETCH_LIMIT = 50;
 
-// จำแท็บไว้ระหว่างเปิดหน้าโปรไฟล์ เพราะหลังกดตอบ
-// หน้า Like อาจถูกสร้างขึ้นใหม่ และต้องกลับมาที่แท็บเดิม
-let tabToRestore: SwipeMode | null = null;
-
 export default function LikeScreen() {
   const router = useRouter();
   const { width } = useWindowDimensions();
 
-  // แท็บที่เลือกอยู่ = โหมดตอนที่เขากด Like เรา
-  const [activeTab, setActiveTab] = useState<SwipeMode | null>(
-    () => tabToRestore
-  );
+  // โหมดปัจจุบันของผู้ใช้
+  const [mode, setMode] = useState<SwipeMode | null>(null);
   const [likes, setLikes] = useState<IncomingLike[]>([]);
 
   const [loading, setLoading] = useState(true);
@@ -99,11 +92,8 @@ export default function LikeScreen() {
   // เช็กว่าผู้ใช้กำลังอยู่หน้า Like หรือไม่
   const isFocusedRef = useRef(false);
 
-  // แท็บของรายการที่แสดงอยู่
-  const activeTabRef = useRef<SwipeMode | null>(activeTab);
-
-  // โหมดล่าสุดของผู้ใช้ ใช้เช็กว่าเพิ่งเปลี่ยนโหมดมาหรือไม่
-  const userModeRef = useRef<SwipeMode | null>(null);
+  // โหมดของรายการที่แสดงอยู่
+  const modeRef = useRef<SwipeMode | null>(null);
 
   // จำนวนแถวที่ดึงจาก server แล้ว ใช้เป็น offset ของหน้าถัดไป
   const fetchedCountRef = useRef(0);
@@ -115,20 +105,6 @@ export default function LikeScreen() {
 
   // เช็กสถานะของแอป
   const appStateRef = useRef(AppState.currentState);
-
-  // --------------------------------------------
-  // เปลี่ยนแท็บ และล้างรายการของแท็บเก่า
-  // --------------------------------------------
-  const showTab = useCallback((tab: SwipeMode) => {
-    activeTabRef.current = tab;
-    fetchedCountRef.current = 0;
-    hasMoreRef.current = false;
-
-    setActiveTab(tab);
-    setLikes([]);
-    setError(null);
-    setLoading(true);
-  }, []);
 
   // --------------------------------------------
   // Load / Refresh Likes
@@ -149,7 +125,7 @@ export default function LikeScreen() {
     setRefreshing(isPullRefresh);
 
     // ไม่ล้าง error ตรงนี้ เพื่อไม่ให้ "No likes yet" แวบขึ้นมา
-    // จะล้างเมื่อโหลดสำเร็จ หรือเมื่อเปลี่ยนแท็บเท่านั้น
+    // จะล้างเมื่อโหลดสำเร็จ หรือเมื่อเปลี่ยนโหมดเท่านั้น
     try {
       const savedMode = await getMode();
 
@@ -161,22 +137,17 @@ export default function LikeScreen() {
         throw new Error('Unable to determine current mode.');
       }
 
-      // เปิดครั้งแรก หรือผู้ใช้เพิ่งเปลี่ยนโหมด: ไปที่แท็บของโหมดนั้น
-      // นอกนั้นให้อยู่แท็บเดิมที่ผู้ใช้เลือกไว้
-      const userModeChanged =
-        userModeRef.current !== null &&
-        userModeRef.current !== savedMode;
-
-      userModeRef.current = savedMode;
-
-      if (
-        activeTabRef.current === null ||
-        (userModeChanged && activeTabRef.current !== savedMode)
-      ) {
-        showTab(savedMode);
+      // เปลี่ยนโหมดแล้ว ไม่แสดงรายการของโหมดเก่า
+      if (modeRef.current && modeRef.current !== savedMode) {
+        fetchedCountRef.current = 0;
+        hasMoreRef.current = false;
+        setLikes([]);
+        setError(null);
+        setLoading(true);
       }
 
-      const tab = activeTabRef.current ?? savedMode;
+      modeRef.current = savedMode;
+      setMode(savedMode);
 
       // ดึงเท่าที่เคยโหลดไว้ เพื่อไม่ให้รายการหดเมื่อกลับมาหน้านี้
       const limit = Math.min(
@@ -184,7 +155,7 @@ export default function LikeScreen() {
         Math.max(PAGE_SIZE, fetchedCountRef.current)
       );
 
-      const rows = await fetchLikes(tab, limit, 0);
+      const rows = await fetchLikes(savedMode, limit, 0);
 
       if (isStale()) {
         return;
@@ -210,16 +181,16 @@ export default function LikeScreen() {
         setRefreshing(false);
       }
     }
-  }, [showTab]);
+  }, []);
 
   // --------------------------------------------
   // Load More เมื่อเลื่อนใกล้สุดรายการ
   // --------------------------------------------
   const loadMore = useCallback(async () => {
-    const currentTab = activeTabRef.current;
+    const currentMode = modeRef.current;
 
     if (
-      !currentTab ||
+      !currentMode ||
       !hasMoreRef.current ||
       !isFocusedRef.current ||
       isReloadingRef.current ||
@@ -236,7 +207,7 @@ export default function LikeScreen() {
 
     try {
       const rows = await fetchLikes(
-        currentTab,
+        currentMode,
         PAGE_SIZE,
         fetchedCountRef.current
       );
@@ -281,7 +252,6 @@ export default function LikeScreen() {
   useFocusEffect(
     useCallback(() => {
       isFocusedRef.current = true;
-      tabToRestore = null;
 
       void loadLikes();
 
@@ -323,18 +293,6 @@ export default function LikeScreen() {
   }, [loadLikes]);
 
   // --------------------------------------------
-  // กดแท็บ Friend / Date
-  // --------------------------------------------
-  const handleTabPress = (tab: SwipeMode) => {
-    if (tab === activeTabRef.current) {
-      return;
-    }
-
-    showTab(tab);
-    void loadLikes();
-  };
-
-  // --------------------------------------------
   // Pull to Refresh
   // --------------------------------------------
   const handleRefresh = useCallback(() => {
@@ -354,7 +312,7 @@ export default function LikeScreen() {
   };
 
   // --------------------------------------------
-  // ความกว้างแท็บ (สูตรเดียวกับหน้า Feed)
+  // ความกว้างแถบโหมด (สูตรเดียวกับแถบแท็บในหน้า Feed)
   // --------------------------------------------
   const pageWidth =
     width >= 768
@@ -376,19 +334,16 @@ export default function LikeScreen() {
   // Open User Profile
   // --------------------------------------------
   const openProfile = (candidate: IncomingLike) => {
-    if (!activeTab) {
+    if (!mode) {
       return;
     }
-
-    tabToRestore = activeTab;
 
     router.push({
       pathname: '/user/[userId]',
       params: {
         userId: candidate.user_id,
         candidate: JSON.stringify(candidate),
-        // ตอบกลับในโหมดเดียวกับที่เขากด Like เรา
-        mode: activeTab,
+        mode,
         source: 'like',
       },
     });
@@ -399,48 +354,22 @@ export default function LikeScreen() {
       edges={['top', 'left', 'right']}
       style={styles.screen}
     >
-      {/* ส่วนหัวแบบเดียวกับหน้า Feed: พื้นขาวต่อเนื่องกับแท็บ */}
+      {/* โลโก้ (ขนาดเดียวกับหน้า Feed) */}
       <View style={styles.header}>
-        <Image
+        <ExpoImage
           source={LIKE_LOGO}
           style={styles.headerLogo}
-          resizeMode="contain"
+          contentFit="contain"
         />
       </View>
 
-      {/* แท็บ Friend / Date (รูปแบบเดียวกับ Feed / My post) */}
-      <View style={[styles.likeTabs, { width: pageWidth }]}>
-        {LIKE_TABS.map((tab, index) => {
-          const isActive = activeTab === tab.mode;
-
-          return (
-            <View key={tab.mode} style={styles.likeTabSlot}>
-              {index > 0 ? (
-                <View style={styles.likeTabDivider} />
-              ) : null}
-
-              <TouchableOpacity
-                activeOpacity={0.8}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: isActive }}
-                style={[
-                  styles.likeTab,
-                  isActive && styles.likeTabActive,
-                ]}
-                onPress={() => handleTabPress(tab.mode)}
-              >
-                <Text
-                  style={[
-                    styles.likeTabText,
-                    isActive && styles.likeTabTextActive,
-                  ]}
-                >
-                  {tab.label}
-                </Text>
-              </TouchableOpacity>
-            </View>
-          );
-        })}
+      {/* โหมดปัจจุบันของผู้ใช้ (ข้อความบอกสถานะ กดไม่ได้) */}
+      <View style={[styles.modeBar, { width: pageWidth }]}>
+        {mode ? (
+          <Text style={styles.modeText}>
+            {MODE_LABELS[mode]}
+          </Text>
+        ) : null}
       </View>
 
       {loading ? (
@@ -546,7 +475,7 @@ export default function LikeScreen() {
                 </Text>
 
                 <Text style={styles.emptyText}>
-                  {activeTab === 'date'
+                  {mode === 'date'
                     ? 'People who like you in Date mode will appear here.'
                     : 'People who like you in Friend mode will appear here.'}
                 </Text>
@@ -670,51 +599,21 @@ const styles = StyleSheet.create({
     height: 75,
   },
 
-  // แท็บ Friend / Date: ค่าเดียวกับ feedTabs ใน feed.tsx
-  likeTabs: {
+  // ค่าเดียวกับแท็บที่เลือกอยู่ใน feed.tsx
+  modeBar: {
     height: 49,
     alignSelf: 'center',
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#DDDDDD',
-  },
-
-  likeTabSlot: {
-    flex: 1,
-    height: '100%',
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-
-  likeTab: {
-    flex: 1,
-    height: '100%',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-
-  likeTabActive: {
+    backgroundColor: '#FFFFFF',
     borderBottomWidth: 2,
     borderBottomColor: '#FF827C',
   },
 
-  likeTabText: {
+  modeText: {
     fontSize: 13,
-    fontWeight: '500',
-    color: '#AAAAAA',
-  },
-
-  likeTabTextActive: {
     fontWeight: '700',
     color: '#FF827C',
-  },
-
-  likeTabDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 22,
-    backgroundColor: '#E7E7E7',
   },
 
   center: {

@@ -447,7 +447,7 @@ const styles = StyleSheet.create({
   },
 
   otherPhoto: {
-    left: '12%',
+    left: '4%',
 
     transform: [
       {
@@ -457,7 +457,7 @@ const styles = StyleSheet.create({
   },
 
   myPhoto: {
-    right: '12%',
+    right: '4%',
 
     transform: [
       {

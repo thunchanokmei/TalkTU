@@ -14,6 +14,7 @@ import {
     TouchableOpacity,
     useWindowDimensions,
     View,
+    ScrollViewInstance
 } from 'react-native';
 
 import {
@@ -113,7 +114,7 @@ function HeightWheel({
     value: number;
     onChange: (value: number) => void;
 }) {
-    const scrollRef = useRef<ScrollView>(null);
+    const scrollRef = useRef<ScrollViewInstance>(null);
     const current = clampHeight(value);
 
     useEffect(() => {
@@ -123,10 +124,7 @@ function HeightWheel({
                 animated: false,
             });
         }, 0);
-
         return () => clearTimeout(timer);
-        // เลื่อนไปค่าเริ่มต้นแค่ตอนเปิดครั้งแรก
-        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     const settle = (offsetY: number) => {

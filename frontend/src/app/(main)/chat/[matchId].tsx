@@ -8,6 +8,7 @@ import React, {
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Image,
   Keyboard,
   KeyboardAvoidingView,
@@ -27,7 +28,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 
 
 import { supabase } from '../../../lib/supabase';
@@ -36,6 +37,7 @@ import Header from '../../../components/chat/Header';
 
 import {
   getChatList,
+  getProfilePhotoUrl,
   getMessages,
   reportChat,
   sendMessage,
@@ -46,7 +48,10 @@ import {
 
 import type { ChatReportReason, } from '../../../features/chat/services/chatService';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type { ChatMessage, } from '../../../features/chat/types';
+import type { ChatListItem, ChatMessage } from '../../../features/chat/types';
+import {
+  markChatNotificationsAsSeen,
+} from '../../../features/notifications/services/notificationBadgeService';
 
 export default function ChatRoom() {
   const params =
@@ -64,31 +69,30 @@ export default function ChatRoom() {
       : '';
 
 
-  const name =
-    typeof params.name === 'string'
-      ? params.name
-      : 'Unknown';
+  // Route parameters identify the room, not its authorization or profile.
+  // Always resolve the partner using the authenticated chat-list RPC.
+  const [authorizedChat, setAuthorizedChat] =
+    useState<ChatListItem | null>(null);
 
-  const image =
-    typeof params.image === 'string'
-      ? params.image
-      : '';
+  const chatLoadGeneration = useRef(0);
+  const authorizedGeneration = useRef(-1);
+  const chatFocusedRef = useRef(false);
+
+  const isChatAuthorized =
+    !!matchId && authorizedChat?.match_id === matchId;
+
+  const name = isChatAuthorized
+    ? authorizedChat?.other_display_name ?? 'Unknown'
+    : 'Chat';
+
+  const image = isChatAuthorized
+    ? getProfilePhotoUrl(authorizedChat?.profile_photo_path ?? null) ?? ''
+    : '';
 
   const pageWidth =
     width >= 768
       ? Math.min(width - 80, 620)
       : width - 24;
-
-  const markCurrentChatAsRead = async () => {
-    const result = await markMessagesAsRead(matchId);
-
-    if (result.error) {
-      console.error(
-        'MARK AS READ ERROR:',
-        result.error
-      );
-    }
-  };
 
   const [messages, setMessages] =
     useState<ChatMessage[]>([]);
@@ -230,116 +234,222 @@ export default function ChatRoom() {
     };
   }, []);
 
-  /* ================= CURRENT USER ================= */
+  /* ================= ACCESS + INITIAL LOAD ================= */
 
-  useEffect(() => {
-    const loadUser = async () => {
-      const {
-        data,
-      } = await supabase.auth.getUser();
+  const markCurrentChatAsRead = useCallback(async () => {
+    const generation = chatLoadGeneration.current;
 
-      setCurrentUserId(
-        data.user?.id ?? null
-      );
-    };
+    const isCurrent = () =>
+      chatFocusedRef.current &&
+      generation === chatLoadGeneration.current &&
+      generation === authorizedGeneration.current &&
+      (Platform.OS === 'web' || AppState.currentState === 'active');
 
-    void loadUser();
-  }, []);
+    if (!matchId || !isCurrent()) return;
 
-  /* ================= LOAD CHAT ================= */
+    try {
+      const result = await markMessagesAsRead(matchId);
 
-  const loadInitialMessages =
-    useCallback(async () => {
+      if (result.error) throw result.error;
+      if (!isCurrent()) return;
+
+      // Only this room's notifications; the existing message unread count
+      // continues to use messages.read_at.
+      await markChatNotificationsAsSeen(matchId);
+    } catch (error) {
+      console.warn('Mark chat as read failed:', error);
+    }
+  }, [matchId]);
+
+  const loadInitialMessages = useCallback(async () => {
+    const generation = ++chatLoadGeneration.current;
+    authorizedGeneration.current = -1;
+    const isCurrent = () =>
+      chatFocusedRef.current &&
+      generation === chatLoadGeneration.current;
+
+    setLoading(true);
+    setError(null);
+    setAuthorizedChat(null);
+    setMessages([]);
+    setCurrentUserId(null);
+    setHasMore(false);
+    setLoadingOlder(false);
+    setSending(false);
+    setShowMessages(false);
+    didInitialScroll.current = false;
+    pageRef.current = 0;
+
+    try {
       if (!matchId) {
-        setError('Invalid match.');
-        setLoading(false);
+        throw new Error('Invalid match.');
+      }
+
+      const { data: authData, error: authError } =
+        await supabase.auth.getUser();
+
+      if (!isCurrent()) return;
+      if (authError || !authData.user) {
+        throw authError ?? new Error('Not authenticated.');
+      }
+
+      const chatResult = await getChatList();
+
+      if (!isCurrent()) return;
+      if (chatResult.error) throw chatResult.error;
+
+      const chat = chatResult.data?.find(
+        (item) => item.match_id === matchId
+      );
+
+      if (!chat) {
+        setError('This chat is no longer available.');
         return;
       }
 
-      setLoading(true);
-      setError(null);
-      pageRef.current = 0;
+      // An empty message list is legitimate only after confirming an
+      // active match, e.g. when the two users have just matched.
+      const result = await getMessages(matchId, 0);
 
-      const result =
-        await getMessages(
-          matchId,
-          0
-        );
+      if (!isCurrent()) return;
+      if (result.error) throw result.error;
 
-      if (result.error) {
-        setError(
-          result.error.message ||
-          'Unable to load messages.'
-        );
+      authorizedGeneration.current = generation;
+      setAuthorizedChat(chat);
+      setCurrentUserId(authData.user.id);
+      setMessages([...result.data].reverse());
+      setHasMore(result.hasMore);
 
-        setMessages([]);
-      } else {
-        setMessages(
-          [...result.data].reverse()
-        );
+      void markCurrentChatAsRead();
+    } catch (error) {
+      if (!isCurrent()) return;
+      setAuthorizedChat(null);
+      setMessages([]);
+      setError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to load chat. Please try again.'
+      );
+    } finally {
+      if (isCurrent()) setLoading(false);
+    }
+  }, [matchId, markCurrentChatAsRead]);
 
-        setHasMore(
-          result.hasMore
-        );
-      }
+  useFocusEffect(
+    useCallback(() => {
+      chatFocusedRef.current = true;
+      void loadInitialMessages();
 
-      setLoading(false);
-    }, [matchId]);
-
-  useEffect(() => {
-    const loadAndMarkRead = async () => {
-      await loadInitialMessages();
-
-      if (!matchId) return;
-
-      const result = await markMessagesAsRead(matchId);
-
-      if (result.error) {
-        console.error('MARK AS READ ERROR:', result.error);
-      }
-    };
-
-    void loadAndMarkRead();
-  }, [loadInitialMessages, matchId]);
-  /* ================= REALTIME ================= */
-  useEffect(() => {
-    if (!matchId) return;
-
-    const channel = supabase
-      .channel(`chat:${matchId}:${Date.now()}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'messages',
-          filter: `match_id=eq.${matchId}`,
-        },
-        (payload) => {
-          const newMsg = payload.new as any;
-          setMessages((prev) =>
-            prev.some((m) => m.id === newMsg.id) ? prev : [...prev, newMsg]
-          );
-          if (newMsg.sender_id !== currentUserId) {
-            void markMessagesAsRead(matchId).then((result) => {
-              if (result.error) {
-                console.error('MARK AS READ ERROR:', result.error);
-              }
-
-            });
+      // Recheck the active match after returning from background.
+      let previousState = AppState.currentState;
+      const appStateSubscription = AppState.addEventListener(
+        'change',
+        (nextState) => {
+          if (nextState === 'active' && previousState !== 'active') {
+            void loadInitialMessages();
           }
+          previousState = nextState;
         }
-      )
-      .subscribe();
+      );
 
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [matchId]);
+      return () => {
+        chatFocusedRef.current = false;
+        chatLoadGeneration.current += 1;
+        authorizedGeneration.current = -1;
+        appStateSubscription.remove();
+      };
+    }, [loadInitialMessages])
+  );
+
+  /* ================= REALTIME ================= */
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!matchId || !currentUserId || !isChatAuthorized) return;
+
+      const generation = chatLoadGeneration.current;
+      let active = true;
+
+      const isCurrent = () =>
+        active &&
+        chatFocusedRef.current &&
+        generation === chatLoadGeneration.current &&
+        generation === authorizedGeneration.current &&
+        (Platform.OS === 'web' || AppState.currentState === 'active');
+
+      if (!isCurrent()) return;
+
+      const channel = supabase
+        .channel(`chat:${matchId}:${Date.now()}`)
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'messages',
+            filter: `match_id=eq.${matchId}`,
+          },
+          (payload) => {
+            if (!isCurrent()) return;
+
+            const newMsg = payload.new as ChatMessage;
+            if (newMsg.deleted_at) return;
+
+            setMessages((prev) =>
+              prev.some((m) => m.id === newMsg.id)
+                ? prev
+                : [...prev, newMsg]
+            );
+
+            if (newMsg.sender_id !== currentUserId) {
+              void markCurrentChatAsRead();
+            }
+          }
+        )
+        .subscribe((status) => {
+          if (status !== 'SUBSCRIBED' || !isCurrent()) return;
+
+          // Reconcile messages received between the initial query and the
+          // subscription becoming active (also useful after reconnect).
+          void getMessages(matchId, 0)
+            .then((result) => {
+              if (!isCurrent() || result.error) return;
+
+              setMessages((previous) => {
+                const byId = new Map(
+                  previous.map((message) => [message.id, message])
+                );
+                for (const message of result.data) {
+                  byId.set(message.id, message);
+                }
+                return Array.from(byId.values()).sort(
+                  (a, b) =>
+                    Date.parse(a.created_at) - Date.parse(b.created_at) ||
+                    a.id.localeCompare(b.id)
+                );
+              });
+
+              void markCurrentChatAsRead();
+            })
+            .catch((error) => {
+              if (isCurrent()) {
+                console.warn('Chat realtime catch-up failed:', error);
+              }
+            });
+        });
+
+      return () => {
+        active = false;
+        void supabase.removeChannel(channel);
+      };
+    }, [matchId, currentUserId, isChatAuthorized, markCurrentChatAsRead])
+  );
 
   const loadOlderMessages = async () => {
     if (
       loadingOlder ||
+      loading ||
+      !isChatAuthorized ||
       !hasMore ||
       !matchId
     ) {
@@ -347,6 +457,7 @@ export default function ChatRoom() {
     }
 
     setLoadingOlder(true);
+    const generation = chatLoadGeneration.current;
 
     const nextPage =
       pageRef.current + 1;
@@ -356,6 +467,13 @@ export default function ChatRoom() {
         matchId,
         nextPage
       );
+
+    if (
+      generation !== chatLoadGeneration.current ||
+      !chatFocusedRef.current
+    ) {
+      return;
+    }
 
     if (result.error) {
       setLoadingOlder(false);
@@ -406,7 +524,10 @@ export default function ChatRoom() {
   const handleSend = async () => {
     const content = input.trim();
 
-    if (!content || sending || !matchId) {
+    if (
+      !content || sending || loading || error ||
+      !isChatAuthorized || !matchId
+    ) {
       return;
     }
 
@@ -420,7 +541,15 @@ export default function ChatRoom() {
     stickToBottomRef.current = true;
 
 
+    const generation = chatLoadGeneration.current;
     const result = await sendMessage(matchId, content);
+
+    if (
+      generation !== chatLoadGeneration.current ||
+      !chatFocusedRef.current
+    ) {
+      return;
+    }
 
     if (result.error) {
       Alert.alert('Unable to send message', result.error.message);
@@ -469,6 +598,7 @@ export default function ChatRoom() {
   };
 
   const openSafety = () => {
+    if (!isChatAuthorized || loading || error) return;
     setSafetyView('menu');
     setShowSafety(true);
   };
@@ -695,7 +825,7 @@ export default function ChatRoom() {
         {/* ================= CHAT ================= */}
 
         <View style={[styles.chatArea, { width: pageWidth }]}>
-          {loading ? (
+          {loading || (!isChatAuthorized && !error) ? (
             <View style={styles.center}>
               <ActivityIndicator
                 size="large"
@@ -820,9 +950,9 @@ export default function ChatRoom() {
             <TouchableOpacity
               style={[
                 styles.sendButton,
-                (!input.trim() || loading || !!error) && styles.sendDisabled,
+                (!input.trim() || loading || !!error || !isChatAuthorized) && styles.sendDisabled,
               ]}
-              disabled={!input.trim() || sending || loading || !!error}
+              disabled={!input.trim() || sending || loading || !!error || !isChatAuthorized}
               onPress={handleSend}
             >
               {sending ? (

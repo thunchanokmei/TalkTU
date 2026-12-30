@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "646340831190",
+    "project_id": "talktu-67d57",
+    "storage_bucket": "talktu-67d57.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:646340831190:android:de63917687807ce580e677",
+        "android_client_info": {
+          "package_name": "com.patidapp.talktu"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAR4ESC1gUH55PWrcFoMI5aQe35yFE_hRE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

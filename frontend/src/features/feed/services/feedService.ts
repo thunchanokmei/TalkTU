@@ -54,6 +54,37 @@ export async function getFeedPosts(
 
 
 /* ======================================================
+   GET POST BY ID
+====================================================== */
+
+export async function getPostById(
+    postId: string
+): Promise<FeedPost | null> {
+
+    const {
+        data,
+        error,
+    } = await supabase.rpc(
+        'get_post_by_id',
+        {
+            p_post_id: postId,
+        }
+    );
+
+    if (error) {
+        throw error;
+    }
+
+    const post = data?.[0];
+
+    if (!post) {
+        return null;
+    }
+
+    return post as FeedPost;
+}
+
+/* ======================================================
    CREATE POST
 ====================================================== */
 

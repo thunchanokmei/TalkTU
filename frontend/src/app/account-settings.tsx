@@ -20,6 +20,11 @@ import { LinearGradient } from 'expo-linear-gradient';
 
 import { supabase } from '../lib/supabase';
 import * as Clipboard from 'expo-clipboard';
+import {
+    unregisterDeviceToken,
+    registerDeviceToken,
+    resetPushLogoutState,
+} from '../lib/deviceTokenService';
 
 const THEME_GRADIENT = ['#FF8D88', '#FFAF79', '#FFD86E'] as const;
 
@@ -49,6 +54,7 @@ export default function AccountSettingsScreen() {
 function AccountSettingsContent() {
     const router = useRouter();
     const deletingAccountRef = useRef(false);
+    const loggingOutRef = useRef(false);
     const [copiedValue, setCopiedValue] = useState<string | null>(null);
 
     const handleCopy = async (value: string) => {
@@ -61,7 +67,12 @@ function AccountSettingsContent() {
     };
 
     const deleteAccount = async () => {
-        if (deletingAccountRef.current) return;
+        if (
+            deletingAccountRef.current ||
+            loggingOutRef.current
+        ) {
+            return;
+        }
 
         deletingAccountRef.current = true;
         let requestAccepted = false;
@@ -141,16 +152,142 @@ function AccountSettingsContent() {
         ]);
     };
 
-    const performLogout = async () => {
-        const { error } = await supabase.auth.signOut();
 
-        if (error) {
-            console.error('Unable to log out:', error);
+    const performLogout = async () => {
+        if (
+            loggingOutRef.current ||
+            deletingAccountRef.current
+        ) {
             return;
         }
-        router.dismissAll();
-        router.replace('/(auth)/login');
+
+        loggingOutRef.current = true;
+
+        let originalUserId: string | null = null;
+        let cleanupAttempted = false;
+        let sessionEnded = false;
+
+        const showLogoutError = (message: string) => {
+            if (Platform.OS === 'web') {
+                window.alert(message);
+            } else {
+                Alert.alert('Log out failed', message);
+            }
+        };
+
+        try {
+            const {
+                data: { session },
+                error: sessionError,
+            } = await supabase.auth.getSession();
+
+            if (sessionError) {
+                throw sessionError;
+            }
+
+            if (!session) {
+                sessionEnded = true;
+                router.replace('/');
+                return;
+            }
+
+            originalUserId = session.user.id;
+            cleanupAttempted = true;
+
+            const tokenRemoved =
+                await unregisterDeviceToken();
+
+            if (!tokenRemoved) {
+                throw new Error(
+                    'Unable to disable push notifications for this device. Please check your connection and try again.'
+                );
+            }
+
+            const { error: signOutError } =
+                await supabase.auth.signOut({
+                    scope: 'local',
+                });
+
+            if (signOutError) {
+                console.warn(
+                    'Sign out warning:',
+                    signOutError.message
+                );
+            }
+
+            const {
+                data: { session: remainingSession },
+                error: verificationError,
+            } = await supabase.auth.getSession();
+
+            if (verificationError) {
+                throw verificationError;
+            }
+
+            if (remainingSession) {
+                throw new Error(
+                    'Unable to log out completely. Please try again.'
+                );
+            }
+
+            sessionEnded = true;
+
+            router.replace('/');
+        } catch (error) {
+            console.warn('Logout error:', error);
+
+            if (cleanupAttempted && !sessionEnded) {
+                resetPushLogoutState();
+
+                try {
+                    const {
+                        data: { session },
+                        error: sessionError,
+                    } = await supabase.auth.getSession();
+
+                    if (!sessionError && !session) {
+                        sessionEnded = true;
+                        router.replace('/');
+                        return;
+                    }
+
+                    if (
+                        !sessionError &&
+                        session &&
+                        session.user.id === originalUserId
+                    ) {
+                        const recovered =
+                            await registerDeviceToken();
+
+                        if (
+                            !recovered &&
+                            Platform.OS !== 'web'
+                        ) {
+                            console.warn(
+                                'Push token recovery was unsuccessful.'
+                            );
+                        }
+                    }
+                } catch (recoveryError) {
+                    console.warn(
+                        'Logout recovery error:',
+                        recoveryError
+                    );
+                }
+            }
+
+            if (!sessionEnded) {
+                showLogoutError(
+                    error instanceof Error
+                        ? error.message
+                        : 'Unable to log out. Please try again.'
+                );
+            }
+        } finally {
+            loggingOutRef.current = false;
+        }
     };
+
 
     const handleLogout = () => {
         const title = 'Log out?';

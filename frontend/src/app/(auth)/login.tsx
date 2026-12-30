@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { router, useLocalSearchParams } from 'expo-router';
-import { supabase } from '../../lib/supabase';
 import {
   Image,
   KeyboardAvoidingView,
@@ -28,6 +27,8 @@ export default function LoginScreen() {
   const [errorMessage, setErrorMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
+  const loginInProgressRef = useRef(false);
+
   const [toastMessage, setToastMessage] = useState('');
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -51,7 +52,12 @@ export default function LoginScreen() {
     };
   }, [toast]);
 
+
   const handleContinue = async () => {
+    if (loginInProgressRef.current) {
+      return;
+    }
+
     const cleanUsername = username.trim();
 
     setErrorMessage('');
@@ -66,51 +72,34 @@ export default function LoginScreen() {
       return;
     }
 
+    loginInProgressRef.current = true;
     setIsLoading(true);
 
     try {
-      const result = await loginWithTu(cleanUsername, password);
+      const result = await loginWithTu(
+        cleanUsername,
+        password
+      );
 
       if (!result.success) {
         setErrorMessage(result.message);
         return;
       }
-      
-      const {
-        data: { user },
-        error: userError,
-      } = await supabase.auth.getUser();
 
-      if (userError || !user) {
-        console.error('Unable to get logged-in user:', userError);
-        setErrorMessage('Unable to load your account. Please try again.');
-        return;
-      }
-
-      const { data: profile, error: profileError } = await supabase
-        .from('profiles')
-        .select('onboarding_completed')
-        .eq('id', user.id)
-        .maybeSingle();
-
-      if (profileError) {
-        console.error('Unable to load profile:', profileError);
-        setErrorMessage('Unable to load your profile. Please try again.');
-        return;
-      }
-
-      if (profile?.onboarding_completed === true) {
-        router.replace('/swipe');
-        return;
-      }
-      router.replace('/agreement');
+      // Index resolves the destination using AuthProvider.
+      router.replace('/');
     } catch (error) {
       console.error('Login error:', error);
-      setErrorMessage('Something went wrong while logging in.');
+
+      setErrorMessage(
+        'Something went wrong while logging in.'
+      );
     } finally {
+      loginInProgressRef.current = false;
       setIsLoading(false);
     }
   };
+
 
   const contentWidth = Math.min(width * 0.86, 390);
   const logoWidth = Math.min(width * 0.72, 320);

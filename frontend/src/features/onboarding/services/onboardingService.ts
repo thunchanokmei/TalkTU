@@ -578,16 +578,25 @@ export async function completeOnboarding() {
     );
   }
 
-  const { error } =
+
+  const { data: updatedProfile, error } =
     await supabase
       .from('profiles')
       .update({
-        onboarding_completed:
-          true,
+        onboarding_completed: true,
       })
-      .eq('id', userId);
+      .eq('id', userId)
+      .select('onboarding_completed')
+      .single();
 
   if (error) {
     throw error;
   }
+
+  if (updatedProfile?.onboarding_completed !== true) {
+    throw new Error(
+      'Unable to complete onboarding. Please try again.'
+    );
+  }
+
 }

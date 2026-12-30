@@ -22,6 +22,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { supabase } from '@/lib/supabase';
 import OnboardingGoButton from '../components/navigation/OnboardingGoButton';
 import { completeOnboarding } from '../features/onboarding/services/onboardingService';
+import { useAuth } from '../features/auth/providers/AuthProvider';
 
 type FoodSpotCategory = 'cafeteria' | 'savory' | 'dessert_drink';
 
@@ -146,6 +147,11 @@ function SelectableChip({
 export default function Bio2Screen() {
     const router = useRouter();
     const { width } = useWindowDimensions();
+
+    const {
+        refreshOnboardingStatus,
+        isOnboardingComplete,
+    } = useAuth();
 
     const pagePadding = Math.max(14, Math.min(width * 0.045, 24));
 
@@ -360,7 +366,17 @@ export default function Bio2Screen() {
         }
     }
 
+
     function goToSwipe() {
+        if (!isOnboardingComplete) {
+            Alert.alert(
+                'Please try again',
+                'Your onboarding status could not be confirmed.'
+            );
+
+            return;
+        }
+
         setFinishVisible(false);
         router.replace('/swipe');
     }
@@ -428,7 +444,18 @@ export default function Bio2Screen() {
             await saveFavoriteFoodSpots(user.id);
             await saveLocations(user.id);
 
+
             await completeOnboarding();
+
+            const completed =
+                await refreshOnboardingStatus();
+
+            if (!completed) {
+                throw new Error(
+                    'Your profile was saved, but we could not confirm your onboarding status. Please try again.'
+                );
+            }
+
             setFinishVisible(true);
 
         } catch (error) {

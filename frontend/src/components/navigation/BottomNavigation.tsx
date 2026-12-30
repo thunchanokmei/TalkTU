@@ -3,7 +3,7 @@ import { supabase } from '../../lib/supabase';
 import * as Notifications from 'expo-notifications';
 import {
   getNotificationBadges,
-  markMatchesAsSeen,
+  markRepliesAsSeen,
   subscribeToNotificationBadgeChanges,
   type NotificationBadgeState,
 } from '../../features/notifications/services/notificationBadgeService';
@@ -67,6 +67,48 @@ function getTabFromPath(pathname: string): BottomNavTab {
 
 const PADDING = 6;
 
+// Fixed-window batching: at most one request in flight per badge type.
+// Events during a request schedule one follow-up, rather than being dropped.
+function createBadgeRefresh(refresh: () => Promise<void>) {
+  const delayMs = 150;
+  let stopped = false;
+  let inFlight = false;
+  let dirty = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const canRefresh = () =>
+    Platform.OS === 'web' ||
+    AppState.currentState == null ||
+    AppState.currentState === 'active';
+
+  const schedule = () => {
+    if (stopped) return;
+    dirty = true;
+    if (inFlight || timer !== null || !canRefresh()) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (stopped || !dirty || !canRefresh()) return;
+      dirty = false;
+      inFlight = true;
+      void refresh()
+        .catch((error) => console.warn('Badge refresh failed:', error))
+        .finally(() => {
+          inFlight = false;
+          if (dirty) schedule();
+        });
+    }, delayMs);
+  };
+
+  const stop = () => {
+    stopped = true;
+    dirty = false;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+
+  return { schedule, stop };
+}
+
 export default function BottomNavigation({
   style,
 }: BottomNavigationProps) {
@@ -82,111 +124,107 @@ export default function BottomNavigation({
       myPosts: false,
     });
 
-  // โหลดจำนวนข้อความที่ยังไม่ได้อ่าน
+  // Keep subscriptions stable across route changes. Coalesce bursts of
+  // Realtime events, Push events and navigation into bounded refreshes.
+  const refreshBadgesRef = useRef<() => void>(() => {});
+
   useEffect(() => {
     let mounted = true;
 
-    const loadTotalUnread = async () => {
+    const unreadRefresh = createBadgeRefresh(async () => {
       const result = await getMyUnreadCounts();
-
       if (!mounted) return;
-
       if (result.error) {
         console.error('BOTTOM NAV UNREAD ERROR:', result.error);
         return;
       }
-
       const total = result.data.reduce(
         (sum, item) => sum + item.unread_count,
         0
       );
-
       setTotalUnread(total);
-    };
+    });
 
-    void loadTotalUnread();
+    const feedRefresh = createBadgeRefresh(async () => {
+      const badges = await getNotificationBadges();
+      if (!mounted) return;
+      setNotificationBadges((previous) =>
+        previous.like === badges.like &&
+        previous.feed === badges.feed &&
+        previous.myPosts === badges.myPosts
+          ? previous
+          : badges
+      );
+    });
+
+    const refreshAll = () => {
+      unreadRefresh.schedule();
+      feedRefresh.schedule();
+    };
+    refreshBadgesRef.current = refreshAll;
+    refreshAll();
 
     const channel = supabase
       .channel(`bottom-nav-unread-${Date.now()}`)
       .on(
         'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'messages',
-        },
-        () => {
-          void loadTotalUnread();
-        }
+        { event: 'INSERT', schema: 'public', table: 'messages' },
+        unreadRefresh.schedule
       )
       .on(
         'postgres_changes',
-        {
-          event: 'UPDATE',
-          schema: 'public',
-          table: 'messages',
-        },
-        () => {
-          void loadTotalUnread();
-        }
+        { event: 'UPDATE', schema: 'public', table: 'messages' },
+        unreadRefresh.schedule
       )
-      .subscribe();
-
-    return () => {
-      mounted = false;
-      void supabase.removeChannel(channel);
-    };
-  }, []);
-
-  // โหลด badge เมื่อเปลี่ยนหน้า กลับเข้าแอป หรือได้รับ Push
-  // ใช้บริการ Supabase ชุดเดียวกับปุ่ม My post เพื่อลดค่า badge ค้าง
-  useEffect(() => {
-    let mounted = true;
-    let requestNumber = 0;
-
-    const refreshBadges = async () => {
-      const currentRequest = ++requestNumber;
-      try {
-        const badges = await getNotificationBadges();
-
-        if (mounted && currentRequest === requestNumber) {
-          setNotificationBadges(badges);
-        }
-      } catch (error) {
-        console.warn('Bottom navigation badge error:', error);
-      }
-    };
-
-    void refreshBadges();
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') unreadRefresh.schedule();
+      });
 
     const appStateSubscription = AppState.addEventListener(
       'change',
       (state) => {
-        if (state === 'active') {
-          void refreshBadges();
-        }
+        if (state === 'active') refreshAll();
       }
     );
 
     const notificationSubscription =
       Platform.OS === 'web'
         ? null
-        : Notifications.addNotificationReceivedListener(() => {
-            void refreshBadges();
-          });
+        : Notifications.addNotificationReceivedListener((notification) => {
+          const type = notification.request.content.data?.type;
+          if (type === 'new_message') {
+            unreadRefresh.schedule();
+          } else if (
+            type === 'post_like' ||
+            type === 'post_comment' ||
+            type === 'comment_reply'
+          ) {
+            feedRefresh.schedule();
+          } else if (type !== 'new_match') {
+            // Unknown/legacy payload: reconcile both badge types.
+            refreshAll();
+          }
+          // New Match intentionally has no badge.
+        });
 
     const unsubscribeBadgeChanges =
-      subscribeToNotificationBadgeChanges(() => {
-        void refreshBadges();
-      });
+      subscribeToNotificationBadgeChanges(feedRefresh.schedule);
 
     return () => {
       mounted = false;
-      requestNumber += 1;
+      refreshBadgesRef.current = () => {};
+      unreadRefresh.stop();
+      feedRefresh.stop();
       appStateSubscription.remove();
       notificationSubscription?.remove();
       unsubscribeBadgeChanges();
+      void supabase.removeChannel(channel);
     };
+  }, []);
+
+  // Reconcile after navigation, without tearing down subscriptions.
+  useEffect(() => {
+    refreshBadgesRef.current();
   }, [pathname]);
 
   const { width, height } = useWindowDimensions();
@@ -341,15 +379,11 @@ export default function BottomNavigation({
     const item = NAV_ITEMS[index];
     if (!item) return;
 
-    // ถือว่าอ่าน New Match เมื่อกดเปิดแท็บ Like
-    if (item.key === 'like') {
-      void markMatchesAsSeen().catch((error) => {
-        console.warn('Mark match as seen failed:', error);
+    if (item.key === 'board') {
+      void markRepliesAsSeen().catch((error) => {
+        console.warn('Mark replies as seen failed:', error);
       });
     }
-
-    // Feed ไม่เคลียร์ Reply ทั้งหมดเมื่อสลับแท็บ
-    // ให้หน้า Feed จัดการสถานะอ่านของรายการที่เปิดจริง
 
     if (item.key === latest.current.activeTab) return;
 
@@ -590,13 +624,12 @@ export default function BottomNavigation({
               </View>
             )}
 
-            {/* New Match / Feed interaction: แสดงเพียงจุดแดง */}
+            {/* Feed interaction: แสดงเพียงจุดแดง */}
             {(
-              (item.key === 'like' && notificationBadges.like) ||
               (item.key === 'board' && notificationBadges.feed)
             ) && (
-              <View style={styles.notificationDot} />
-            )}
+                <View style={styles.notificationDot} />
+              )}
           </Animated.View>
 
           <Text style={styles.navLabel}>

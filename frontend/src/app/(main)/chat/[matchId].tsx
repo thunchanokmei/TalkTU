@@ -26,6 +26,7 @@ import {
 
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
+import * as Notifications from 'expo-notifications';
 import { Ionicons } from '@expo/vector-icons';
 
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
@@ -52,6 +53,64 @@ import type { ChatListItem, ChatMessage } from '../../../features/chat/types';
 import {
   markChatNotificationsAsSeen,
 } from '../../../features/notifications/services/notificationBadgeService';
+
+// Local rows never go to Supabase. Only the existing send_message RPC writes.
+type LocalSendState = 'sending' | 'unconfirmed';
+type DisplayMessage = ChatMessage & { localSendState?: LocalSendState };
+
+function mergeConfirmedMessages(
+  previous: DisplayMessage[],
+  incoming: ChatMessage[],
+): DisplayMessage[] {
+  if (incoming.length === 0) return previous;
+  const confirmed = new Map<string, ChatMessage>();
+  const local: DisplayMessage[] = [];
+  for (const message of previous) {
+    if (message.localSendState) local.push(message);
+    else confirmed.set(message.id, message);
+  }
+  for (const message of incoming) {
+    if (!message.deleted_at) confirmed.set(message.id, message);
+  }
+  return [
+    ...Array.from(confirmed.values()).sort((a, b) =>
+      Date.parse(a.created_at) - Date.parse(b.created_at) ||
+      a.id.localeCompare(b.id)
+    ),
+    ...local,
+  ];
+}
+
+function readSavedMessage(
+  data: unknown, matchId: string, userId: string,
+): ChatMessage | null {
+  const returned = Array.isArray(data)
+    ? (data.length === 1 ? data[0] : null)
+    : data;
+  if (!returned || typeof returned !== 'object') return null;
+  const row = returned as Partial<ChatMessage>;
+  if (
+    typeof row.id !== 'string' || row.match_id !== matchId ||
+    row.sender_id !== userId || typeof row.content !== 'string' ||
+    typeof row.created_at !== 'string' ||
+    !Number.isFinite(Date.parse(row.created_at)) ||
+    row.deleted_at !== null ||
+    (row.read_at !== null && typeof row.read_at !== 'string')
+  ) return null;
+  return row as ChatMessage;
+}
+
+function settleLocalMessage(
+  previous: DisplayMessage[], localId: string,
+  saved: ChatMessage | null, buffered: ChatMessage[],
+): DisplayMessage[] {
+  const next = saved
+    ? previous.filter(message => message.id !== localId)
+    : previous.map(message => message.id === localId
+        ? { ...message, localSendState: 'unconfirmed' as const }
+        : message);
+  return mergeConfirmedMessages(next, saved ? [...buffered, saved] : buffered);
+}
 
 export default function ChatRoom() {
   const params =
@@ -95,21 +154,45 @@ export default function ChatRoom() {
       : width - 24;
 
   const [messages, setMessages] =
-    useState<ChatMessage[]>([]);
+    useState<DisplayMessage[]>([]);
 
   const [currentUserId, setCurrentUserId] =
     useState<string | null>(null);
 
-  const [input, setInput] =
-    useState('');
+  const [input, setInput] = useState('');
+  // Update synchronously so two taps before the next React render cannot
+  // enqueue the same draft twice.
+  const draftRef = useRef('');
+  const changeDraft = (text: string) => {
+    draftRef.current = text;
+    setInput(text);
+  };
+  const localSendSequence = useRef(0);
+  const inFlightIds = useRef(new Set<string>());
+  // An own-message Realtime event may arrive before its RPC response.
+  // Hold own server rows while sends are unresolved; reconcile by server ID,
+  // never by text or timestamp (two identical messages are legitimate).
+  const heldOwnRows = useRef(new Map<string, ChatMessage>());
+
+  const mergeIncomingMessages = useCallback((rows: ChatMessage[], userId: string) => {
+    const immediate: ChatMessage[] = [];
+    for (const row of rows) {
+      if (row.deleted_at) continue;
+      if (row.sender_id === userId && inFlightIds.current.size > 0) {
+        heldOwnRows.current.set(row.id, row);
+      } else {
+        immediate.push(row);
+      }
+    }
+    if (immediate.length > 0) {
+      setMessages(previous => mergeConfirmedMessages(previous, immediate));
+    }
+  }, []);
 
   const [loading, setLoading] =
     useState(true);
 
   const [loadingOlder, setLoadingOlder] =
-    useState(false);
-
-  const [sending, setSending] =
     useState(false);
 
   const [hasMore, setHasMore] =
@@ -156,8 +239,9 @@ export default function ChatRoom() {
 
 
 
-          // ตรวจอีกครั้งหลัง layout ปรับขนาดเสร็จ
-          setTimeout(() => {
+          // Recheck on the next frame, rather than hiding the chat for 250 ms.
+          // onContentSizeChange also keeps the latest message visible.
+          requestAnimationFrame(() => {
             if (cancelled) return;
 
             scrollRef.current?.scrollToEnd({
@@ -166,7 +250,7 @@ export default function ChatRoom() {
 
             didInitialScroll.current = true;
             setShowMessages(true);
-          }, 250);
+          });
         });
       });
     };
@@ -236,6 +320,8 @@ export default function ChatRoom() {
 
   /* ================= ACCESS + INITIAL LOAD ================= */
 
+  const dismissedChatGeneration = useRef<number | null>(null);
+
   const markCurrentChatAsRead = useCallback(async () => {
     const generation = chatLoadGeneration.current;
 
@@ -256,6 +342,32 @@ export default function ChatRoom() {
       // Only this room's notifications; the existing message unread count
       // continues to use messages.read_at.
       await markChatNotificationsAsSeen(matchId);
+
+      // Once per authorized room-load generation, clear only notifications
+      // already displayed for this conversation. Do not clear other rooms
+      // or feed notifications; foreground delivery is handled in _layout.
+      if (
+        Platform.OS !== 'web' &&
+        isCurrent() &&
+        dismissedChatGeneration.current !== generation
+      ) {
+        dismissedChatGeneration.current = generation;
+        try {
+          const presented = await Notifications.getPresentedNotificationsAsync();
+          if (!isCurrent()) return;
+
+          const matching = presented.filter(({ request }) => {
+            const data = request.content.data;
+            return data?.type === 'new_message' &&
+              data?.targetType === 'chat' && data?.targetId === matchId;
+          });
+          await Promise.all(matching.map(({ request }) =>
+            Notifications.dismissNotificationAsync(request.identifier)
+          ));
+        } catch (dismissError) {
+          console.warn('Dismiss chat notifications failed:', dismissError);
+        }
+      }
     } catch (error) {
       console.warn('Mark chat as read failed:', error);
     }
@@ -275,7 +387,8 @@ export default function ChatRoom() {
     setCurrentUserId(null);
     setHasMore(false);
     setLoadingOlder(false);
-    setSending(false);
+    inFlightIds.current.clear();
+    heldOwnRows.current.clear();
     setShowMessages(false);
     didInitialScroll.current = false;
     pageRef.current = 0;
@@ -356,6 +469,8 @@ export default function ChatRoom() {
         chatFocusedRef.current = false;
         chatLoadGeneration.current += 1;
         authorizedGeneration.current = -1;
+        inFlightIds.current.clear();
+        heldOwnRows.current.clear();
         appStateSubscription.remove();
       };
     }, [loadInitialMessages])
@@ -395,11 +510,7 @@ export default function ChatRoom() {
             const newMsg = payload.new as ChatMessage;
             if (newMsg.deleted_at) return;
 
-            setMessages((prev) =>
-              prev.some((m) => m.id === newMsg.id)
-                ? prev
-                : [...prev, newMsg]
-            );
+            mergeIncomingMessages([newMsg], currentUserId);
 
             if (newMsg.sender_id !== currentUserId) {
               void markCurrentChatAsRead();
@@ -415,19 +526,7 @@ export default function ChatRoom() {
             .then((result) => {
               if (!isCurrent() || result.error) return;
 
-              setMessages((previous) => {
-                const byId = new Map(
-                  previous.map((message) => [message.id, message])
-                );
-                for (const message of result.data) {
-                  byId.set(message.id, message);
-                }
-                return Array.from(byId.values()).sort(
-                  (a, b) =>
-                    Date.parse(a.created_at) - Date.parse(b.created_at) ||
-                    a.id.localeCompare(b.id)
-                );
-              });
+              mergeIncomingMessages(result.data, currentUserId);
 
               void markCurrentChatAsRead();
             })
@@ -442,7 +541,7 @@ export default function ChatRoom() {
         active = false;
         void supabase.removeChannel(channel);
       };
-    }, [matchId, currentUserId, isChatAuthorized, markCurrentChatAsRead])
+    }, [matchId, currentUserId, isChatAuthorized, markCurrentChatAsRead, mergeIncomingMessages])
   );
 
   const loadOlderMessages = async () => {
@@ -486,28 +585,7 @@ export default function ChatRoom() {
       return;
     }
 
-    const older =
-      [...result.data].reverse();
-
-    setMessages((current) => {
-      const existing =
-        new Set(
-          current.map(
-            (item) => item.id
-          )
-        );
-
-      const unique =
-        older.filter(
-          (item) =>
-            !existing.has(item.id)
-        );
-
-      return [
-        ...unique,
-        ...current,
-      ];
-    });
+    if (currentUserId) mergeIncomingMessages(result.data, currentUserId);
 
     pageRef.current =
       nextPage;
@@ -521,49 +599,109 @@ export default function ChatRoom() {
 
   /* ================= SEND ================= */
 
-  const handleSend = async () => {
-    const content = input.trim();
+  const handleSend = () => {
+    const content = draftRef.current.trim();
+    const generation = chatLoadGeneration.current;
+    const userId = currentUserId;
 
     if (
-      !content || sending || loading || error ||
-      !isChatAuthorized || !matchId
-    ) {
-      return;
-    }
+      !content || loading || error || safetyBusy || !isChatAuthorized ||
+      !matchId || !userId || !chatFocusedRef.current ||
+      generation !== authorizedGeneration.current ||
+      (Platform.OS !== 'web' && AppState.currentState !== 'active')
+    ) return;
 
     if (content.length > 5000) {
       Alert.alert('Message too long', 'Message cannot exceed 5000 characters.');
       return;
     }
 
+    const localId = `local-${Date.now()}-${++localSendSequence.current}`;
+    const local: DisplayMessage = {
+      id: localId,
+      match_id: matchId,
+      sender_id: userId,
+      content,
+      created_at: new Date().toISOString(),
+      read_at: null,
+      deleted_at: null,
+      localSendState: 'sending',
+    };
 
-    setSending(true);
+    inFlightIds.current.add(localId);
     stickToBottomRef.current = true;
+    changeDraft('');
+    if (messages.length === 0) {
+      didInitialScroll.current = true;
+      setShowMessages(true);
+    }
+    setMessages(previous => [...previous, local]);
 
+    // Start each accepted tap immediately. The composer is not locked by an
+    // earlier request. Database creation time remains the authoritative order.
+    // Never automatically retry an ambiguous network failure.
+    const submit = async () => {
+      let saved: ChatMessage | null = null;
+      try {
+        const result = await sendMessage(matchId, content);
+        if (!result.error) {
+          saved = readSavedMessage(result.data, matchId, userId);
+        }
+        if (result.error || !saved) {
+          console.warn('Message delivery not confirmed');
+        }
+      } catch {
+        console.warn('Message delivery not confirmed');
+      }
 
+      if (
+        generation !== chatLoadGeneration.current ||
+        generation !== authorizedGeneration.current ||
+        !chatFocusedRef.current ||
+        !inFlightIds.current.has(localId)
+      ) return;
+
+      inFlightIds.current.delete(localId);
+      if (saved) heldOwnRows.current.delete(saved.id);
+      const buffered = inFlightIds.current.size === 0
+        ? Array.from(heldOwnRows.current.values())
+        : [];
+      if (inFlightIds.current.size === 0) heldOwnRows.current.clear();
+
+      setMessages(previous => settleLocalMessage(previous, localId, saved, buffered));
+    };
+
+    void submit();
+  };
+
+  const openUnconfirmedMessage = (message: DisplayMessage) => {
+    if (message.localSendState !== 'unconfirmed') return;
     const generation = chatLoadGeneration.current;
-    const result = await sendMessage(matchId, content);
-
-    if (
-      generation !== chatLoadGeneration.current ||
-      !chatFocusedRef.current
-    ) {
-      return;
-    }
-
-    if (result.error) {
-      Alert.alert('Unable to send message', result.error.message);
-      setSending(false);
-      return;
-    }
-    setInput('');
-    setSending(false);
-
-    inputRef.current?.focus();
-
-    setTimeout(() => {
-      scrollRef.current?.scrollToEnd({ animated: true });
-    }, 100);
+    const isCurrent = () => chatFocusedRef.current &&
+      generation === chatLoadGeneration.current &&
+      generation === authorizedGeneration.current;
+    const dismiss = () => {
+      if (!isCurrent()) return;
+      setMessages(previous => previous.filter(row => row.id !== message.id));
+    };
+    Alert.alert(
+      'Delivery not confirmed',
+      'This message may already have been saved. Check the conversation before sending again. Restoring the text does not send it automatically.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Dismiss', style: 'destructive', onPress: dismiss },
+        { text: 'Restore text', onPress: () => {
+          if (!isCurrent()) return;
+          if (draftRef.current.length > 0) {
+            Alert.alert('Draft is not empty', 'Finish or clear your current draft first.');
+            return;
+          }
+          changeDraft(message.content);
+          dismiss();
+          inputRef.current?.focus();
+        } },
+      ],
+    );
   };
 
   /* ================= SCROLL ================= */
@@ -664,6 +802,12 @@ export default function ChatRoom() {
 
       if (error) throw error;
 
+      authorizedGeneration.current = -1;
+      inFlightIds.current.clear();
+      heldOwnRows.current.clear();
+      setAuthorizedChat(null);
+      setMessages([]);
+      setError('This chat is no longer available.');
       setSafetySuccessMessage(`Unmatched ${name} successfully.`);
       setSafetyView('success');
     } catch (error) {
@@ -708,6 +852,10 @@ export default function ChatRoom() {
        * Do not leave the blocked
        * conversation visible.
        */
+      authorizedGeneration.current = -1;
+      inFlightIds.current.clear();
+      heldOwnRows.current.clear();
+      setAuthorizedChat(null);
       setMessages([]);
 
       setShowSafety(false);
@@ -922,6 +1070,7 @@ export default function ChatRoom() {
                       showAvatar={showAvatar}
                       avatarUri={image}
                       onAvatarPress={openProfile}
+                      onUnconfirmedPress={openUnconfirmedMessage}
                     />
                   );
                 })
@@ -935,7 +1084,7 @@ export default function ChatRoom() {
             <TextInput
               ref={inputRef}
               value={input}
-              onChangeText={setInput}
+              onChangeText={changeDraft}
               placeholder={`Say something to ${name}`}
               placeholderTextColor="#999999"
               multiline
@@ -950,16 +1099,14 @@ export default function ChatRoom() {
             <TouchableOpacity
               style={[
                 styles.sendButton,
-                (!input.trim() || loading || !!error || !isChatAuthorized) && styles.sendDisabled,
+                (!input.trim() || loading || !!error || safetyBusy || !isChatAuthorized) && styles.sendDisabled,
               ]}
-              disabled={!input.trim() || sending || loading || !!error || !isChatAuthorized}
+              disabled={!input.trim() || loading || !!error || safetyBusy || !isChatAuthorized}
               onPress={handleSend}
+              accessibilityRole="button"
+              accessibilityLabel="Send message"
             >
-              {sending ? (
-                <ActivityIndicator size="small" color="#FFFFFF" />
-              ) : (
-                <Ionicons name="arrow-up" size={20} color="#FFFFFF" />
-              )}
+              <Ionicons name="arrow-up" size={20} color="#FFFFFF" />
             </TouchableOpacity>
           </View>
         </View>
@@ -1284,12 +1431,14 @@ function MessageBubble({
   showAvatar,
   avatarUri,
   onAvatarPress,
+  onUnconfirmedPress,
 }: {
-  message: ChatMessage;
+  message: DisplayMessage;
   isMe: boolean;
   showAvatar: boolean;
   avatarUri?: string;
   onAvatarPress?: () => void;
+  onUnconfirmedPress: (message: DisplayMessage) => void;
 }) {
   const time = new Date(message.created_at).toLocaleTimeString([], {
     hour: '2-digit',
@@ -1331,9 +1480,21 @@ function MessageBubble({
           <Text style={[styles.myBubbleText, styles.myBubbleText]}>
             {message.content}
           </Text>
-          <Text style={[styles.messageTime, styles.myMessageTime]}>
-            {time}
-          </Text>
+          {message.localSendState === 'unconfirmed' ? (
+            <TouchableOpacity
+              onPress={() => onUnconfirmedPress(message)}
+              accessibilityRole="button"
+              accessibilityLabel="Message delivery not confirmed. Options"
+            >
+              <Text style={[styles.messageTime, styles.myMessageTime, styles.localSendStatus]}>
+                Not confirmed · Options
+              </Text>
+            </TouchableOpacity>
+          ) : (
+            <Text style={[styles.messageTime, styles.myMessageTime]}>
+              {message.localSendState === 'sending' ? 'Sending…' : time}
+            </Text>
+          )}
         </LinearGradient>
       ) : (
         <View style={[styles.bubble, styles.otherBubble]}>
@@ -1475,10 +1636,7 @@ const styles = StyleSheet.create({
 
   myBubble: {
     borderBottomRightRadius: 5,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.08,
-    shadowRadius: 3,
+    // Do not apply a dynamic shadow to the gradient native view.
   },
   myBubbleText: {
     fontSize: 16,
@@ -1487,6 +1645,12 @@ const styles = StyleSheet.create({
 
   myMessageTime: {
     color: 'rgba(255,255,255,0.8)',
+  },
+  localSendStatus: {
+    fontSize: 10,
+    fontWeight: '600',
+    textDecorationLine: 'underline',
+    paddingVertical: 4,
   },
 
   messageTime: {

@@ -52,6 +52,26 @@ export async function getFeedPosts(
     );
 }
 
+/* ======================================================
+   GET MY POSTS
+====================================================== */
+
+export async function getMyPosts(
+    limit = 20,
+    offset = 0
+): Promise<FeedPost[]> {
+    const { data, error } = await supabase.rpc(
+        'get_my_posts',
+        {
+            p_limit: limit,
+            p_offset: offset,
+        }
+    );
+
+    if (error) throw error;
+
+    return (data ?? []) as FeedPost[];
+}
 
 /* ======================================================
    GET POST BY ID
@@ -319,30 +339,53 @@ export async function togglePostLike(
 ====================================================== */
 
 export async function getPostComments(
-    postId: string
+    postId: string,
+    targetCommentId?: string | null
 ): Promise<FeedComment[]> {
-    const {
-        data,
-        error,
-    } = await supabase.rpc(
-        'get_post_comments',
-        {
-            p_post_id:
-                postId,
+    const pageSize = 100;
+    let offset = 0;
 
-            p_limit: 100,
+    const comments = new Map<string, FeedComment>();
 
-            p_offset: 0,
+    while (true) {
+        const { data, error } = await supabase.rpc(
+            'get_post_comments',
+            {
+                p_post_id: postId,
+                p_limit: pageSize,
+                p_offset: offset,
+            }
+        );
+
+        if (error) throw error;
+
+        const rows = (data ?? []) as FeedComment[];
+
+        for (const comment of rows) {
+            comments.set(comment.comment_id, comment);
         }
-    );
 
-    if (error) {
-        throw error;
+        const target = targetCommentId
+            ? comments.get(targetCommentId)
+            : undefined;
+
+        const targetLoaded =
+            target &&
+            (
+                !target.parent_comment_id ||
+                comments.has(target.parent_comment_id)
+            );
+
+        if (
+            !targetCommentId ||
+            targetLoaded ||
+            rows.length < pageSize
+        ) {
+            return Array.from(comments.values());
+        }
+
+        offset += rows.length;
     }
-
-    return (
-        (data ?? []) as FeedComment[]
-    );
 }
 
 
@@ -381,30 +424,30 @@ export async function createComment(
 }
 
 export async function createReply(
-  postId: string,
-  parentCommentId: string,
-  content: string
+    postId: string,
+    parentCommentId: string,
+    content: string
 ): Promise<string> {
-  const cleanContent = content.trim();
+    const cleanContent = content.trim();
 
-  if (!cleanContent) {
-    throw new Error('Reply is required.');
-  }
-
-  const { data, error } = await supabase.rpc(
-    'create_anonymous_reply',
-    {
-      p_post_id: postId,
-      p_parent_comment_id: parentCommentId,
-      p_content: cleanContent,
+    if (!cleanContent) {
+        throw new Error('Reply is required.');
     }
-  );
 
-  if (error) {
-    throw error;
-  }
+    const { data, error } = await supabase.rpc(
+        'create_anonymous_reply',
+        {
+            p_post_id: postId,
+            p_parent_comment_id: parentCommentId,
+            p_content: cleanContent,
+        }
+    );
 
-  return data as string;
+    if (error) {
+        throw error;
+    }
+
+    return data as string;
 }
 
 
@@ -413,34 +456,34 @@ export async function createReply(
 ====================================================== */
 
 export async function deletePost(
-  postId: string
+    postId: string
 ) {
-  const {
-    data,
-    error,
-  } =
-    await supabase
-      .from('posts')
-      .update({
-        deleted_at:
-          new Date().toISOString(),
-      })
-      .eq(
-        'id',
-        postId
-      )
-      .select('id')
-      .maybeSingle();
+    const {
+        data,
+        error,
+    } =
+        await supabase
+            .from('posts')
+            .update({
+                deleted_at:
+                    new Date().toISOString(),
+            })
+            .eq(
+                'id',
+                postId
+            )
+            .select('id')
+            .maybeSingle();
 
-  if (error) {
-    throw error;
-  }
+    if (error) {
+        throw error;
+    }
 
-  if (!data) {
-    throw new Error(
-      'Post not found or you do not have permission to delete it.'
-    );
-  }
+    if (!data) {
+        throw new Error(
+            'Post not found or you do not have permission to delete it.'
+        );
+    }
 }
 
 

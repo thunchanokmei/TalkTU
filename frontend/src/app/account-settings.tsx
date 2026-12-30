@@ -20,7 +20,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 
 import { supabase } from '../lib/supabase';
 import * as Clipboard from 'expo-clipboard';
-import { unregisterDeviceToken, resetPushLogoutState } from '../lib/deviceTokenService';
+import { unregisterDeviceToken, resetPushLogoutState, registerDeviceToken } from '../lib/deviceTokenService';
 
 const THEME_GRADIENT = ['#FF8D88', '#FFAF79', '#FFD86E'] as const;
 
@@ -50,6 +50,7 @@ export default function AccountSettingsScreen() {
 function AccountSettingsContent() {
     const router = useRouter();
     const deletingAccountRef = useRef(false);
+    const loggingOutRef = useRef(false);
     const [copiedValue, setCopiedValue] = useState<string | null>(null);
 
     const handleCopy = async (value: string) => {
@@ -62,7 +63,7 @@ function AccountSettingsContent() {
     };
 
     const deleteAccount = async () => {
-        if (deletingAccountRef.current) return;
+        if (deletingAccountRef.current || loggingOutRef.current) return;
 
         deletingAccountRef.current = true;
         let requestAccepted = false;
@@ -143,30 +144,45 @@ function AccountSettingsContent() {
     };
 
     const performLogout = async () => {
-        const tokenRemoved = await unregisterDeviceToken();
+        if (loggingOutRef.current || deletingAccountRef.current) return;
+        loggingOutRef.current = true;
+        let signedOut = false;
+        let tokenRemoved = false;
 
-        if (!tokenRemoved) {
-            const message =
-                'Unable to disable push notifications for this device. Please check your connection and try again.';
+        try {
+            tokenRemoved = await unregisterDeviceToken();
+            if (!tokenRemoved) {
+                throw new Error(
+                    'Unable to disable push notifications for this device. Please check your connection and try again.'
+                );
+            }
 
+            const { error } = await supabase.auth.signOut({ scope: 'local' });
+            if (error) throw error;
+            signedOut = true;
+
+            router.dismissAll();
+            router.replace('/(auth)/login');
+        } catch (error) {
+            console.warn('Sign out failed:', error);
+            const message = tokenRemoved
+                ? 'Unable to log out. Please try again.'
+                : 'Unable to disable push notifications for this device. Please check your connection and try again.';
             if (Platform.OS === 'web') {
                 window.alert(message);
             } else {
                 Alert.alert('Log out failed', message);
             }
-            return;
+        } finally {
+            if (!signedOut) {
+                resetPushLogoutState();
+                if (tokenRemoved) {
+                    // Best-effort restoration if the account is still signed in.
+                    void registerDeviceToken();
+                }
+            }
+            loggingOutRef.current = false;
         }
-
-        const { error } = await supabase.auth.signOut({
-            scope: 'local',
-        });
-
-        if (error) {
-            console.warn('Sign out warning:', error.message);
-        }
-
-        router.dismissAll();
-        router.replace('/(auth)/login');
     };
 
     const handleLogout = () => {

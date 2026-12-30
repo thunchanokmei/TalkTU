@@ -140,6 +140,8 @@ export async function sendMessage(
     };
   }
 
+  const startedAt = Date.now();
+
   const {
     data,
     error,
@@ -151,6 +153,11 @@ export async function sendMessage(
     }
   );
 
+  console.log(
+    '[PERF] send_message:',
+    Date.now() - startedAt,
+    'ms'
+  );
   if (error) {
     return {
       data: null,

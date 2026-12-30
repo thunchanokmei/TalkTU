@@ -59,6 +59,7 @@ import {
   createPost,
   deletePost,
   getFeedPosts,
+  getMyPosts,
   getPostById,
   getPostComments,
   getPostImageUrl,
@@ -77,6 +78,7 @@ import {
   subscribeToNotificationBadgeChanges,
   getNotificationPostTarget,
   markFeedNotificationAsRead,
+  markRepliesForLoadedCommentsAsSeen,
 } from '../../features/notifications/services/notificationBadgeService';
 
 import {
@@ -160,19 +162,30 @@ export default function FeedScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [hasMore, setHasMore] = useState(true);
   const [activeFeedTab, setActiveFeedTab] = useState<FeedTab>('feed');
   const [unreadPostIds, setUnreadPostIds] = useState<Set<string>>(
     () => new Set<string>()
   );
-  // Keep old notified posts separate from the main Feed pagination.
+  const [myPosts, setMyPosts] = useState<FeedPost[]>([]);
+  const [loadingMyPosts, setLoadingMyPosts] = useState(false);
+  const [loadingMoreMyPosts, setLoadingMoreMyPosts] = useState(false);
+  const [hasMoreMyPosts, setHasMoreMyPosts] = useState(true);
+  // Extra notified posts are not counted in My post pagination.
   const [extraMyPosts, setExtraMyPosts] = useState<FeedPost[]>([]);
+  const pageRef = useRef({
+    feed: { request: 0, offset: 0, busy: false, hasMore: true },
+    mine: { request: 0, offset: 0, busy: false, hasMore: true },
+  });
   const [loadingUnreadPosts, setLoadingUnreadPosts] = useState(false);
   const badgeRequestRef = useRef(0);
   const badgeFocusedRef = useRef(false);
   const detailRequestRef = useRef(0);
 
   const hasMyPostsNotification = unreadPostIds.size > 0;
+
+  useFocusEffect(useCallback(() => {
+    return () => { detailRequestRef.current += 1; };
+  }, []));
 
 
   /* =======================================================
@@ -242,56 +255,91 @@ export default function FeedScreen() {
       : width - 24;
 
 
-  const loadedOwnPosts = posts.filter((post) => post.is_mine);
-  const loadedPostIds = new Set(posts.map((post) => post.post_id));
+  const loadedMyPostIds = new Set(myPosts.map((post) => post.post_id));
 
-  const visiblePosts =
-    activeFeedTab === 'mine'
-      ? [
-        ...loadedOwnPosts,
+  const visiblePosts = activeFeedTab === 'mine'
+    ? [
+        ...myPosts,
         ...extraMyPosts.filter(
-          (post) => post.is_mine && !loadedPostIds.has(post.post_id)
+          (post) => post.is_mine && !loadedMyPostIds.has(post.post_id)
         ),
       ].sort((a, b) =>
         b.created_at.localeCompare(a.created_at) ||
         b.post_id.localeCompare(a.post_id)
       )
-      : posts;
+    : posts;
 
-  // Update both lists without changing the main Feed pagination offset.
   const updatePostLists = (
     update: (current: FeedPost[]) => FeedPost[]
   ) => {
     setPosts(update);
+    setMyPosts(update);
     setExtraMyPosts(update);
   };
 
-
   /* ======================================================
-     LOAD FEED
+     LOAD FEED / MY POSTS (independent pagination)
   ====================================================== */
 
-  const loadFeed = useCallback(async () => {
+  const loadPage = useCallback(async (
+    tab: FeedTab,
+    reset: boolean,
+    showLoading = false
+  ) => {
+    const page = pageRef.current[tab];
+    if (!reset && (page.busy || !page.hasMore)) return;
+
+    const request = ++page.request;
+    const offset = reset ? 0 : page.offset;
+    const isMine = tab === 'mine';
+    const setList = isMine ? setMyPosts : setPosts;
+    const setInitialLoading = isMine ? setLoadingMyPosts : setLoading;
+    const setMoreLoading = isMine ? setLoadingMoreMyPosts : setLoadingMore;
+
+    page.busy = true;
+    if (reset) {
+      setInitialLoading(showLoading);
+      setMoreLoading(false);
+    } else {
+      setMoreLoading(true);
+    }
+
     try {
-      setLoading(true);
+      const fetchPosts = isMine ? getMyPosts : getFeedPosts;
+      const data = await fetchPosts(PAGE_SIZE, offset);
+      if (request !== page.request) return;
 
-      const data = await getFeedPosts(PAGE_SIZE, 0);
+      const rows = isMine ? data.filter((post) => post.is_mine) : data;
+      page.offset = offset + data.length;
+      page.hasMore = data.length === PAGE_SIZE;
+      if (isMine) setHasMoreMyPosts(page.hasMore);
 
-      setPosts(data);
-      setHasMore(data.length === PAGE_SIZE);
+      setList((current) => {
+        if (reset) return rows;
+        const byId = new Map(current.map((post) => [post.post_id, post] as const));
+        for (const post of rows) byId.set(post.post_id, post);
+        return Array.from(byId.values());
+      });
+
+      if (isMine && reset) setExtraMyPosts([]);
     } catch (error) {
-      console.error('Load feed error:', error);
-
-      Alert.alert('Error', 'Unable to load feed.');
+      if (request !== page.request) return;
+      console.error(`Load ${tab} posts error:`, error);
+      if (reset) {
+        Alert.alert('Error', isMine ? 'Unable to load your posts.' : 'Unable to load feed.');
+      }
     } finally {
-      setLoading(false);
+      if (request === page.request) {
+        page.busy = false;
+        setInitialLoading(false);
+        setMoreLoading(false);
+      }
     }
   }, []);
 
-
   useEffect(() => {
-    void loadFeed();
-  }, [loadFeed]);
+    void loadPage('feed', true, true);
+  }, [loadPage]);
 
   // Refresh from the database, not from a local read flag.
   const refreshUnreadPosts = useCallback(async () => {
@@ -350,17 +398,17 @@ export default function FeedScreen() {
   );
 
   // Old posts with notifications must also be reachable from My post.
-  // Keep these rows separate so posts.length remains the Feed offset.
+  // Keep these rows separate so they do not affect My post pagination.
   useEffect(() => {
     let active = true;
 
-    if (activeFeedTab !== 'mine' || loading) {
+    if (activeFeedTab !== 'mine' || loadingMyPosts) {
       setLoadingUnreadPosts(false);
       return;
     }
 
     const knownIds = new Set([
-      ...posts.map((post) => post.post_id),
+      ...myPosts.map((post) => post.post_id),
       ...extraMyPosts.map((post) => post.post_id),
     ]);
 
@@ -420,54 +468,35 @@ export default function FeedScreen() {
     return () => {
       active = false;
     };
-  }, [activeFeedTab, loading, posts, extraMyPosts, unreadPostIds]);
+  }, [activeFeedTab, loadingMyPosts, myPosts, extraMyPosts, unreadPostIds]);
 
   const openMyPosts = () => {
-    setActiveFeedTab('mine');
+    if (activeFeedTab !== 'mine') {
+      setActiveFeedTab('mine');
+      void loadPage('mine', true, true);
+    }
     void refreshUnreadPosts();
   };
 
+  const openFeed = () => {
+    if (activeFeedTab !== 'feed') {
+      setActiveFeedTab('feed');
+      void loadPage('feed', true, true);
+    }
+    void refreshUnreadPosts();
+  };
 
   const refreshFeed = async () => {
+    setRefreshing(true);
     try {
-      setRefreshing(true);
-
-      const data = await getFeedPosts(PAGE_SIZE, 0);
-
-      setPosts(data);
-      setExtraMyPosts([]);
-      setHasMore(data.length === PAGE_SIZE);
-    } catch (error) {
-      console.error('Refresh feed error:', error);
+      await loadPage(activeFeedTab, true);
     } finally {
       setRefreshing(false);
       void refreshUnreadPosts();
     }
   };
 
-
-  const loadMore = async () => {
-    if (loading || loadingMore || !hasMore) {
-      return;
-    }
-
-    try {
-      setLoadingMore(true);
-
-      const more = await getFeedPosts(PAGE_SIZE, posts.length);
-
-      setPosts((current) => [...current, ...more]);
-
-      if (more.length < PAGE_SIZE) {
-        setHasMore(false);
-      }
-    } catch (error) {
-      console.error('Load more feed error:', error);
-    } finally {
-      setLoadingMore(false);
-    }
-  };
-
+  const loadMore = () => loadPage(activeFeedTab, false);
 
   /* ======================================================
      CREATE POST
@@ -658,9 +687,36 @@ export default function FeedScreen() {
 
   const openPostDetail = useCallback(
     async (
-      post: FeedPost
+      post: FeedPost,
+      notificationTarget?: { commentId: string | null }
     ): Promise<FeedComment[] | null> => {
       const request = ++detailRequestRef.current;
+
+      if (!notificationTarget) {
+        try {
+          const freshPost = await getPostById(post.post_id);
+          if (request !== detailRequestRef.current) return null;
+          if (!freshPost) {
+            const removeUnavailable = (current: FeedPost[]) =>
+              current.filter((item) => item.post_id !== post.post_id);
+            setPosts(removeUnavailable);
+            setMyPosts(removeUnavailable);
+            setExtraMyPosts(removeUnavailable);
+            void refreshUnreadPosts();
+            void loadPage('feed', true);
+            void loadPage('mine', true);
+            Alert.alert('Post unavailable', 'This post is no longer available.');
+            return null;
+          }
+          post = freshPost;
+        } catch (error) {
+          if (request === detailRequestRef.current) {
+            console.warn('Refresh post detail failed:', error);
+            Alert.alert('Unable to open post', 'Please try again.');
+          }
+          return null;
+        }
+      }
 
       setSelectedPost(post);
       setDetailVisible(true);
@@ -673,7 +729,8 @@ export default function FeedScreen() {
 
       try {
         loadedComments = await getPostComments(
-          post.post_id
+          post.post_id,
+          notificationTarget?.commentId
         );
 
         if (request !== detailRequestRef.current) {
@@ -688,6 +745,8 @@ export default function FeedScreen() {
             error
           );
 
+          setDetailVisible(false);
+          setSelectedPost(null);
           Alert.alert(
             'Error',
             'Unable to load comments.'
@@ -715,13 +774,26 @@ export default function FeedScreen() {
         }
       }
 
-      if (request !== detailRequestRef.current) {
-        return null;
+      if (request !== detailRequestRef.current) return null;
+
+      // If the user dismissed a system push and opens a post manually,
+      // mark only reply notifications whose comments were actually loaded.
+      // A push tap still marks its own notification in the handler below.
+      if (!notificationTarget) {
+        try {
+          const loadedIds = new Set(loadedComments.map((c) => c.comment_id));
+          const replyIds = loadedComments
+            .filter((c) => c.parent_comment_id && loadedIds.has(c.parent_comment_id))
+            .map((c) => c.comment_id);
+          await markRepliesForLoadedCommentsAsSeen(replyIds);
+        } catch (error) {
+          console.warn('Mark loaded replies as seen failed:', error);
+        }
       }
 
-      return loadedComments;
+      return request === detailRequestRef.current ? loadedComments : null;
     },
-    []
+    [refreshUnreadPosts, loadPage]
   );
 
 
@@ -785,7 +857,9 @@ export default function FeedScreen() {
           }
 
           const loadedComments =
-            await openPostDetail(post);
+            await openPostDetail(post, {
+              commentId: target.comment_id,
+            });
 
           if (!active || loadedComments === null) {
             return;
@@ -798,8 +872,10 @@ export default function FeedScreen() {
             target.comment_id &&
             !loadedComments.some(
               (comment) =>
-                comment.comment_id ===
-                target.comment_id
+                comment.comment_id === target.comment_id &&
+                (!comment.parent_comment_id || loadedComments.some(
+                  (parent) => parent.comment_id === comment.parent_comment_id
+                ))
             )
           ) {
             Alert.alert(
@@ -1105,6 +1181,7 @@ export default function FeedScreen() {
 
       setDeleteConfirmVisible(false);
       setDeleteTarget(null);
+      void loadPage(activeFeedTab, true);
 
       Alert.alert(
         'ลบโพสต์แล้ว',
@@ -1225,7 +1302,7 @@ export default function FeedScreen() {
               styles.feedTab,
               activeFeedTab === 'feed' && styles.feedTabActive,
             ]}
-            onPress={() => setActiveFeedTab('feed')}
+            onPress={openFeed}
           >
             <Text
               style={[
@@ -1271,7 +1348,7 @@ export default function FeedScreen() {
         ================================================= */}
 
         <View style={[styles.feedContainer, { width: pageWidth }]}>
-          {loading ? (
+          {(activeFeedTab === 'mine' ? loadingMyPosts : loading) ? (
             <View style={styles.center}>
               <ActivityIndicator size="large" color="#FF7F87" />
 
@@ -1365,12 +1442,14 @@ export default function FeedScreen() {
                 )
               }
               ListFooterComponent={
-                loadingMore || (activeFeedTab === 'mine' && loadingUnreadPosts) ? (
+                (activeFeedTab === 'mine'
+                  ? loadingMoreMyPosts || loadingUnreadPosts
+                  : loadingMore) ? (
                   <ActivityIndicator
                     style={{ marginVertical: 18 }}
                     color="#FF7F87"
                   />
-                ) : activeFeedTab === 'mine' && hasMore ? (
+                ) : activeFeedTab === 'mine' && hasMoreMyPosts ? (
                   <TouchableOpacity
                     style={styles.loadMoreMyPostsButton}
                     onPress={() => { void loadMore(); }}

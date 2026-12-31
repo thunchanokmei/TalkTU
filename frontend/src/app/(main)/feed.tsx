@@ -57,6 +57,7 @@ import {
   createComment,
   createReply,
   createPost,
+  deleteComment,
   deletePost,
   getFeedPosts,
   getPostById,
@@ -196,6 +197,9 @@ export default function FeedScreen() {
   const [commentText, setCommentText] = useState('');
   const [replyingTo, setReplyingTo] = useState<FeedComment | null>(null);
   const [commentSending, setCommentSending] = useState(false);
+  const [deleteCommentTarget, setDeleteCommentTarget] =
+    useState<FeedComment | null>(null);
+  const [deleteCommentLoading, setDeleteCommentLoading] = useState(false);
 
 
   /* =======================================================
@@ -667,6 +671,7 @@ export default function FeedScreen() {
       setCommentText('');
       setComments([]);
       setReplyingTo(null);
+      setDeleteCommentTarget(null);
       setCommentsLoading(true);
 
       let loadedComments: FeedComment[];
@@ -858,6 +863,7 @@ export default function FeedScreen() {
     setCommentsLoading(false);
     setCommentText('');
     setReplyingTo(null);
+    setDeleteCommentTarget(null);
   };
 
 
@@ -889,14 +895,10 @@ export default function FeedScreen() {
 
       setComments(data);
 
-      // Count top-level comments only.
-      const topLevelCount = data.filter(
-        (comment) => !comment.parent_comment_id
-      ).length;
-
+      // comment_count includes replies, same as get_feed_posts.
       const updateCount = (post: FeedPost): FeedPost => ({
         ...post,
-        comment_count: topLevelCount,
+        comment_count: Math.max(post.comment_count + 1, data.length),
       });
 
       updatePostLists((current) =>
@@ -923,6 +925,84 @@ export default function FeedScreen() {
       );
     } finally {
       setCommentSending(false);
+    }
+  };
+
+
+  /* ======================================================
+     DELETE OWN COMMENT / REPLY
+  ====================================================== */
+
+  const closeDeleteComment = () => {
+    if (deleteCommentLoading) {
+      return;
+    }
+
+    setDeleteCommentTarget(null);
+  };
+
+
+  const confirmDeleteComment = async () => {
+    if (!deleteCommentTarget || !selectedPost || deleteCommentLoading) {
+      return;
+    }
+
+    const commentId = deleteCommentTarget.comment_id;
+    const postId = selectedPost.post_id;
+
+    // Deleting a comment also removes its replies.
+    const remaining = comments.filter(
+      (comment) =>
+        comment.comment_id !== commentId &&
+        comment.parent_comment_id !== commentId
+    );
+    const removedCount = comments.length - remaining.length;
+
+    try {
+      setDeleteCommentLoading(true);
+
+      await deleteComment(commentId);
+
+      setComments((current) =>
+        current.filter(
+          (comment) =>
+            comment.comment_id !== commentId &&
+            comment.parent_comment_id !== commentId
+        )
+      );
+
+      setReplyingTo((current) =>
+        current?.comment_id === commentId ? null : current
+      );
+
+      // comment_count includes replies, same as get_feed_posts.
+      const decreaseCount = (post: FeedPost): FeedPost =>
+        post.post_id === postId
+          ? {
+            ...post,
+            comment_count: Math.max(
+              post.comment_count - removedCount,
+              remaining.length
+            ),
+          }
+          : post;
+
+      updatePostLists((current) => current.map(decreaseCount));
+
+      setSelectedPost((current) =>
+        current ? decreaseCount(current) : current
+      );
+
+      setDeleteCommentTarget(null);
+    } catch (error) {
+      console.error('Delete comment error:', error);
+
+      Alert.alert(
+        'Error',
+        'ลบคอมเมนต์ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง'
+      );
+    } finally {
+      setDeleteCommentLoading(false);
     }
   };
 
@@ -1664,23 +1744,38 @@ export default function FeedScreen() {
                             </Text>
                           </View>
 
-                          <TouchableOpacity
-                            onPress={() => {
-                              setReplyingTo(item);
-                              setCommentText('');
-                            }}
-                            style={{
-                              paddingVertical: 7,
-                              paddingHorizontal: 8,
-                              marginLeft: 5,
-                              marginBottom: 1,
-                              marginTop: -2,
-                            }}
-                          >
-                            <Text style={{ color: '#8E8E8E', fontSize: 12, fontWeight: '600' }}>
-                              Reply
-                            </Text>
-                          </TouchableOpacity>
+                          <View style={styles.commentActions}>
+                            <TouchableOpacity
+                              onPress={() => {
+                                setReplyingTo(item);
+                                setCommentText('');
+                              }}
+                              style={{
+                                paddingVertical: 7,
+                                paddingHorizontal: 8,
+                                marginLeft: 5,
+                                marginBottom: 1,
+                                marginTop: -2,
+                              }}
+                            >
+                              <Text style={{ color: '#8E8E8E', fontSize: 12, fontWeight: '600' }}>
+                                Reply
+                              </Text>
+                            </TouchableOpacity>
+
+                            {item.is_mine ? (
+                              <TouchableOpacity
+                                accessibilityRole="button"
+                                accessibilityLabel="Delete comment"
+                                style={styles.commentDeleteButton}
+                                onPress={() => setDeleteCommentTarget(item)}
+                              >
+                                <Text style={styles.commentDeleteText}>
+                                  Delete
+                                </Text>
+                              </TouchableOpacity>
+                            ) : null}
+                          </View>
 
                           {replies.map((reply) => (
                             <View
@@ -1722,6 +1817,19 @@ export default function FeedScreen() {
                                 <Text style={styles.commentContent}>
                                   {reply.content}
                                 </Text>
+
+                                {reply.is_mine ? (
+                                  <TouchableOpacity
+                                    accessibilityRole="button"
+                                    accessibilityLabel="Delete reply"
+                                    style={styles.replyDeleteButton}
+                                    onPress={() => setDeleteCommentTarget(reply)}
+                                  >
+                                    <Text style={styles.commentDeleteText}>
+                                      Delete
+                                    </Text>
+                                  </TouchableOpacity>
+                                ) : null}
                               </View>
                             </View>
                           ))}
@@ -1800,6 +1908,68 @@ export default function FeedScreen() {
             </KeyboardAvoidingView>
           </SafeAreaView>
         </SafeAreaProvider>
+
+
+        {/* DELETE COMMENT CONFIRM
+            Nested here so iOS can show it above the post detail. */}
+
+        <Modal
+          visible={deleteCommentTarget !== null}
+          transparent
+          animationType="fade"
+          onRequestClose={closeDeleteComment}
+        >
+          <View style={styles.deleteOverlay}>
+            <Pressable
+              style={styles.deleteBackdrop}
+              onPress={closeDeleteComment}
+            />
+
+            <View style={styles.deleteDialog}>
+              <View style={styles.deleteIconCircle}>
+                <Ionicons name="trash-outline" size={25} color="#E65353" />
+              </View>
+
+              <Text style={styles.deleteTitle}>
+                {deleteCommentTarget?.parent_comment_id
+                  ? 'Delete reply?'
+                  : 'Delete comment?'}
+              </Text>
+
+              <Text style={styles.deleteDescription}>
+                {deleteCommentTarget?.parent_comment_id
+                  ? 'คุณแน่ใจหรือไม่ว่าต้องการลบการตอบกลับนี้?'
+                  : 'คุณแน่ใจหรือไม่ว่าต้องการลบคอมเมนต์นี้?\nการตอบกลับทั้งหมดจะถูกลบไปด้วย'}
+              </Text>
+
+              <View style={styles.deleteActions}>
+                <TouchableOpacity
+                  style={styles.deleteCancelButton}
+                  disabled={deleteCommentLoading}
+                  onPress={closeDeleteComment}
+                >
+                  <Text style={styles.deleteCancelText}>
+                    Cancel
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.deleteConfirmButton}
+                  disabled={deleteCommentLoading}
+                  onPress={confirmDeleteComment}
+                >
+                  {deleteCommentLoading ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Text style={styles.deleteConfirmText}>
+                      Delete
+                    </Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
       </Modal>
 
 
@@ -3043,6 +3213,23 @@ const styles = StyleSheet.create({
   },
 
   commentTime: { fontSize: 9, color: '#AAAAAA' },
+
+  commentActions: { flexDirection: 'row', alignItems: 'center' },
+
+  commentDeleteButton: {
+    paddingVertical: 7,
+    paddingHorizontal: 8,
+    marginBottom: 1,
+    marginTop: -2,
+  },
+
+  replyDeleteButton: {
+    alignSelf: 'flex-start',
+    paddingVertical: 7,
+    paddingRight: 8,
+  },
+
+  commentDeleteText: { fontSize: 12, fontWeight: '600', color: '#E65353' },
 
   commentInputContainer: {
     paddingHorizontal: 15,
